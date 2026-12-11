@@ -6,6 +6,14 @@ This prototype extends MASIHA's Apache-2.0 hybrid with banked ROM row decoders, 
 
 The local integer score is 0.762892 R² across the three held-out recordings. Routed power is pending.
 
+## Upper accumulator clocks
+
+This branch starts from Shared-row commit `a942e02b09b3f720d361c89f77b1042786a2d428`. It adds one clock gate per group of eight filter accumulators for bits 15 through 10. Each power-of-two update has magnitude at most 1,020, so those six bits can advance or retreat by at most one, including wraparound. The gate enables the whole group when bit 10 of any member changes, or when reset is active. The low ten bits use the original layer clock. Weight files, calibration data, the training pipeline and the submission manifest come directly from the original Shared-row commit.
+
+The existing 118-cell accumulator cone passed SAT transition parity for all input values. The new RTL produced byte-identical output and timing records on all **292,305** held-out bins in the same native Verilator harness that validated Shared-row against its integer model. Its inherited mean held-out R² is **0.7628919655233753**. The unmodified official Icarus testbench also matched on 160 masked June 30 bins, with 9,527 active root cycles and 15.6 µs maximum tick latency. [Verification data and hashes](verification/upper6-group8.json)
+
+The masked serial-update replay counted 34.18% fewer accumulator state bit clocks per bin. Weighting state and gate clock-input pulses by their SKY130 Liberty input capacitances gives a 32.37% reduction in the pin-only activity metric. An eight-neuron native synthesis microbenchmark increased mapped cell area by 1.52%. Clock tree insertion must carry the new child clocks and check the late carry-derived enables. Routed timing and power remain unmeasured.
+
 ## Upstream design description
 
 # MASIHA: a hybrid decoder, a filter-bank network and two spiking networks under one read-out

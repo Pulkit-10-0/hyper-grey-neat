@@ -211,6 +211,48 @@ module neat_fb_nrn #(parameter integer AW = 16, parameter integer DB = 8) (
   always @(posedge clk) acc <= d;
 endmodule
 
+// A non-reset 8-bit PoT change is at most 1020 in magnitude. The upper
+// six bits of a 16-bit sum therefore change by at most one modulo 64.
+// Gate those bits in groups of eight whenever bit ten changes in any lane.
+module neat_fb_accumulators #(parameter integer N = 96, AW = 16, DB = 8) (
+  input wire clk, reset,
+  input wire [3*N-1:0] code,
+  input wire d_sign,
+  input wire [DB-1:0] d_mag,
+  output wire [AW*N-1:0] acc
+);
+  genvar i, g, k;
+  generate
+    if (AW == 16 && DB == 8) begin : g_split
+      wire [16*N-1:0] next_acc;
+      wire [N-1:0] high_change;
+      for (i = 0; i < N; i = i + 1) begin : g_low
+        reg [9:0] low;
+        neat_fb_nrn_cone #(.AW(16), .DB(8)) u_c (.acc(acc[16*i +: 16]), .code(code[3*i +: 3]),
+          .d_sign(d_sign), .d_mag(d_mag), .reset(reset), .d(next_acc[16*i +: 16]));
+        assign high_change[i] = acc[16*i+10] ^ next_acc[16*i+10];
+        always @(posedge clk) low <= next_acc[16*i +: 10];
+        assign acc[16*i +: 10] = low;
+      end
+      for (g = 0; g < (N + 7) / 8; g = g + 1) begin : g_group
+        localparam integer FIRST = 8*g, WIDTH = ((N - FIRST) < 8) ? (N - FIRST) : 8;
+        wire high_clk;
+        `NEAT_FB_ICG(u_icg_upper, clk, (reset | (|high_change[FIRST +: WIDTH])), high_clk)
+        for (k = FIRST; k < FIRST + WIDTH; k = k + 1) begin : g_high
+          reg [5:0] high;
+          always @(posedge high_clk) high <= next_acc[16*k+10 +: 6];
+          assign acc[16*k+10 +: 6] = high;
+        end
+      end
+    end else begin : g_shared
+      for (i = 0; i < N; i = i + 1) begin : g_elem
+        neat_fb_nrn #(.AW(AW), .DB(DB)) u_n (.clk(clk), .reset(reset), .code(code[3*i +: 3]),
+          .d_sign(d_sign), .d_mag(d_mag), .acc(acc[AW*i +: AW]));
+      end
+    end
+  endgenerate
+endmodule
+
 // one channel of the filter bank: 4 cascaded leaky stages + 1 slow stage, all in one cycle; 4 features out.
 // Each stage in "gain form" (as in pipeline/intfb.py): z += in - (z >>> K); S = z >>> K (z holds S and its remainder,
 // so the small inputs are not lost). Stage 0 and the slow stage 4 take x << XS, stage i the new S of stage i-1.
@@ -483,7 +525,13 @@ module neat_fb #(
   neat_fb_rom_l2 u_r2 (.ra(ra2), .rb(rb2), .w(code2));
   wire m1_clk, m2_clk;
   `NEAT_FB_ICG(u_icg_m1, core_clk, reset | rq1, m1_clk)
+  wire [AW1*H1-1:0] acc1;
+  neat_fb_accumulators #(.N(H1), .AW(AW1), .DB(FB)) u_acc1 (
+    .clk(m1_clk), .reset(reset), .code(code1), .d_sign(ds1), .d_mag(dm1), .acc(acc1));
   `NEAT_FB_ICG(u_icg_m2, core_clk, reset | rq2, m2_clk)
+  wire [AW2*H2-1:0] acc2;
+  neat_fb_accumulators #(.N(H2), .AW(AW2), .DB(FB)) u_acc2 (
+    .clk(m2_clk), .reset(reset), .code(code2), .d_sign(ds2), .d_mag(dm2), .acc(acc2));
   // ReLU with operand isolation: the logic sees the sums only while the next layer reads them
   wire iso1 = (st == F_CM1) | run2 | (st == F_CM2);
   wire iso2 = (st == F_CM2) | run3 | f_out;
@@ -501,9 +549,7 @@ module neat_fb #(
     .clk(core_clk), .reset(reset), .commit(st == F_CM2), .changed(nz_h1), .value(h1), .snapshot(h1o_w));
   genvar gk;
   generate for (gk = 0; gk < H1; gk = gk + 1) begin : g_l1
-    wire signed [AW1-1:0] a;
-    neat_fb_nrn #(.AW(AW1), .DB(FB)) u_n (.clk(m1_clk), .reset(reset), .code(code1[3*gk +: 3]), .d_sign(ds1),
-      .d_mag(dm1), .acc(a));
+    wire signed [AW1-1:0] a = acc1[AW1*gk +: AW1];
     assign h1[HB*gk +: HB] = relu(a & {AW1{iso1}});
     assign nz_h1[gk] = (h1[HB*gk +: HB] != h1o_w[HB*gk +: HB]);
   end endgenerate
@@ -511,9 +557,7 @@ module neat_fb #(
   neat_fb_snapshot #(.N(H2), .BITS(HB)) u_h2_snapshot (
     .clk(core_clk), .reset(reset), .commit(f_out), .changed(nz_h2), .value(h2), .snapshot(h2o_w));
   generate for (gk = 0; gk < H2; gk = gk + 1) begin : g_l2
-    wire signed [AW2-1:0] a;
-    neat_fb_nrn #(.AW(AW2), .DB(FB)) u_n (.clk(m2_clk), .reset(reset), .code(code2[3*gk +: 3]), .d_sign(ds2),
-      .d_mag(dm2), .acc(a));
+    wire signed [AW2-1:0] a = acc2[AW2*gk +: AW2];
     assign h2[HB*gk +: HB] = relu(a & {AW2{iso2}});
     assign nz_h2[gk] = (h2[HB*gk +: HB] != h2o_w[HB*gk +: HB]);
   end endgenerate

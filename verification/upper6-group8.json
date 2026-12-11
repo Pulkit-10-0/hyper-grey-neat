@@ -1,0 +1,51 @@
+{
+  "baseline_commit": "a942e02b09b3f720d361c89f77b1042786a2d428",
+  "baseline_result_sha256": "63d0bd848acd4f55d225488cbdf3f602cb138936bf79101ac410580756dd79cd",
+  "rtl_payload_sha256": "53d1de47369d443bcc36b69fc98ded9ba30914819320e6a8166b428630905c42",
+  "full_bench": {
+    "simulator": "Verilator 5.052 with native macOS toolchain",
+    "testbench": "Shared-row accelerated idle-clock testbench",
+    "testbench_sha256": "c920a5b293a3091daf1e0ef28aa119e3b092cb99564fdb2b92ac72438e2deec5",
+    "bins": 292305,
+    "mean_inherited_r2": 0.7628919655233753,
+    "sessions": {
+      "indy_20160622_01": {
+        "bins": 132745,
+        "output_sha256": "0f6d8058f15eb4350e7c9549268ee07c2857d35e89a751ccb363a10fd0c84961",
+        "timing_sha256": "8fe2ae132f9ee5bf3732f8fa7017b89ae85dacb691d5fb7c397d344c31d940dd",
+        "max_latency_ns": 20000.0,
+        "max_arrival_ns": 32900.0,
+        "overruns": 0,
+        "r2": 0.8191646429841921
+      },
+      "indy_20160630_01": {
+        "bins": 107444,
+        "output_sha256": "da2e63d4bb4632c425e687246d067c9ab6d9b3f85cebe182d04e120eed1dac03",
+        "timing_sha256": "86dfee38b3d042278075c79b3e51ae8ee5e9a4d5b1856969b805109d279d9bfa",
+        "max_latency_ns": 21200.0,
+        "max_arrival_ns": 28700.0,
+        "overruns": 0,
+        "r2": 0.6870919296940966
+      },
+      "indy_20170131_02": {
+        "bins": 52116,
+        "output_sha256": "6897811df3e6942f50a3a102c3e1d50662cb0e6c78d5894ed5b454ce82185feb",
+        "timing_sha256": "b494d42d16ba98941a284891c894fef723232a46890b4acaf5b725fb88dad865",
+        "max_latency_ns": 18600.0,
+        "max_arrival_ns": 50700.0,
+        "overruns": 0,
+        "r2": 0.7824193238918374
+      }
+    }
+  },
+  "masked_bench": {
+    "testbench": "Unmodified official Icarus RTL testbench",
+    "testbench_sha256": "d64e93bb3cc59edb49f078c73506f6866478fd7dc7cd8e28bdbd79370020479d",
+    "session": "indy_20160630_01",
+    "bins": 160,
+    "active_root_clocks": 9527,
+    "max_latency_ns": 15600,
+    "output_sha256": "29e83a76494a2fb07c88fb1e7910ccfa3b1f12834fd55eaf640d135a9215c80e"
+  },
+  "routed_power_status": "unmeasured"
+}
