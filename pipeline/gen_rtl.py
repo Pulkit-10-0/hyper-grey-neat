@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified by Hyper Grey from MASIHA's Apache-2.0 release for shared row decoding and bounds on membrane voltage.
 """Write the RTL files of one session from its integer model (the pipeline's generate step).
 
 Usage: gen_rtl.py <model .npz written by export.py> <out dir> [--rom logic|cells]

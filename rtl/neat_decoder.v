@@ -1,31 +1,21 @@
+// Modified by Hyper Grey from MASIHA's Apache-2.0 release for two filter paths with shared temporal readout and one spiking path.
+// The filter network builds on J.d'Arc's GamAM-MLP (Apache-2.0).
 `timescale 1ns/1ps
 `include "neat_config.vh"       // generated: the constants of both parts (NEAT_... spiking, NEAT_FB_... filter bank)
-`include "neat_weights.vh"      // generated: the hardwired weights of both parts (neat_rom; neat_trunk_l1, neat_trunk_l2)
-// NEAT Open Hardware Challenge: hybrid decoder. Two decoders of different kinds see the same events, and their
-// read-outs, fitted together (pipeline/hybrid_export.py), add up to one output:
+`include "neat_weights.vh"      // generated: the spiking ROM and both filter banks' hidden-layer ROMs
+// NEAT Open Hardware Challenge: hybrid decoder. All three branches see the same events.
 //
-//   u_fb   rtl/neat_fb.v    filter bank and a two-layer network with power-of-two weights (J.d'Arc's GamAM-MLP entry,
-//                           Apache-2.0; the changes are listed at the top of that file)
-//   u_snn  rtl/neat_snn.v   sparse recurrent spiking networks with one clock gate per neuron (our first entry)
+//   u_fb_a, u_fb_b  rtl/neat_fb.v     two filter banks and their power-of-two hidden layers
+//   u_snn           rtl/neat_snn.v    three sparse recurrent spiking groups
 //
-//   out_x = out_x(u_fb) + ((out_x(u_snn) <<< 2) >>> QX)        out_y = out_y(u_fb) + ((out_y(u_snn) <<< 2) >>> QY)
-//
-// QX and QY (0..15) belong to the session's image: they put the read-out weights of both parts on one scale (the
-// spiking part's output times 4 down to 1/8192).
-// Bit-exact with pipeline/hybrid_model.py.
-//
-// Events. An event is taken in a cycle in which both parts are ready (ev_ok of each part is the other's ev_ready);
-// both see ev_valid and the tick directly, so both wake up together.
-//
-// Output. Each part computes its bin on its own and pulses its out_valid. The spiking part's output is only valid in
-// that cycle and is captured here (one clock pulse per bin); the filter-bank part holds its output in registers. One
-// cycle after the later of the two pulses this module pulses out_valid with the sum.
+// The filter banks' signed dot products join before the shared integrators, shifts and high-pass. Their output is
+// added to the spiking output, whose two session-specific shifts QX and QY align the output scales.
 //
 // Configuration words (32 bits, each in its own range of addresses):
 //   0x0000 .. 0x03ff   the filter-bank part, at its own addresses (input projection, read-out)
 //   0x0400 .. 0x07ff   the spiking part, its word a at 0x0400 + a (bias row, read-out)
 //   0x0800             QX in bits 3..0, QY in bits 11..8
-// A word of the spiking part or of this module is taken in one cycle; the filter-bank part sets cfg_ready itself.
+//   0x0c00 .. 0x0fff   the second filter bank, its word a at 0x0c00 + a
 `ifndef NEAT_ICG
 `ifdef NEAT_SYNTH
   `define NEAT_ICG(name, c, e, g) sky130_fd_sc_hd__dlclkp_1 name (.CLK(c), .GATE(e), .GCLK(g));
@@ -49,48 +39,62 @@ module neat_decoder (
   output wire [31:0] out_y,
   output wire        clk_req      // 0: the clock may be stopped
 );
-  localparam integer SB = `NEAT_WB + 17;                           // bits of the spiking part's output
+  localparam integer SB = `NEAT_WB + 17;
+  localparam integer UB = 24;
 
   // ------------------------------------------------------------------ configuration
-  wire sel_fb = (cfg_addr[15:10] == 6'd0);
+  wire sel_a  = (cfg_addr[15:10] == 6'd0);
   wire sel_sn = (cfg_addr[15:10] == 6'd1);
   wire sel_q  = (cfg_addr == 16'h0800);
-  wire fb_cfg_ready;
-  assign cfg_ready = sel_fb ? fb_cfg_ready : 1'b1;
+  wire sel_b  = (cfg_addr[15:10] == 6'd3);
+  wire a_cfg_ready, b_cfg_ready, sn_cfg_ready;
+  wire [15:0] local_cfg_addr = {6'd0, cfg_addr[9:0]};
+  assign cfg_ready = sel_a ? a_cfg_ready : sel_b ? b_cfg_ready : sel_sn ? sn_cfg_ready : 1'b1;
   wire q_clk;
   `NEAT_ICG(u_icg_q, clk, cfg_valid & sel_q, q_clk)
   reg [3:0] qx, qy;
   always @(posedge q_clk) begin qx <= cfg_data[3:0]; qy <= cfg_data[11:8]; end
 
-  // ------------------------------------------------------------------ the two parts
-  wire        fb_ev_ready, sn_ev_ready, fb_ov, sn_ov, fb_req, sn_req, sn_cfg_ready;
-  wire [31:0] fb_x, fb_y, sn_x, sn_y;
-  neat_fb u_fb (
+  // ------------------------------------------------------------------ the three branches
+  // Each branch takes the event only when both of its peers are ready at the same edge.
+  wire a_ev_ready, b_ev_ready, sn_ev_ready, a_ov, b_ov, sn_ov, a_req, b_req, sn_req;
+  wire [6*UB-1:0] a_dots, b_dots;
+  wire [31:0] sn_x, sn_y;
+  neat_fb #(.UB(UB)) u_fb_a (
     .clk(clk), .reset(reset),
-    .cfg_valid(cfg_valid & sel_fb), .cfg_ready(fb_cfg_ready), .cfg_addr(cfg_addr), .cfg_data(cfg_data),
-    .ev_valid(ev_valid), .ev_ok(sn_ev_ready), .ev_ready(fb_ev_ready), .ev_ch(ev_ch), .tick(tick),
-    .out_valid(fb_ov), .out_x(fb_x), .out_y(fb_y), .clk_req(fb_req));
+    .cfg_valid(cfg_valid & sel_a), .cfg_ready(a_cfg_ready), .cfg_addr(local_cfg_addr), .cfg_data(cfg_data),
+    .ev_valid(ev_valid), .ev_ok(b_ev_ready & sn_ev_ready), .ev_ready(a_ev_ready), .ev_ch(ev_ch), .tick(tick),
+    .out_valid(a_ov), .dots(a_dots), .clk_req(a_req));
+  neat_fb #(.BANK_B(1), .UB(UB)) u_fb_b (
+    .clk(clk), .reset(reset),
+    .cfg_valid(cfg_valid & sel_b), .cfg_ready(b_cfg_ready), .cfg_addr(local_cfg_addr), .cfg_data(cfg_data),
+    .ev_valid(ev_valid), .ev_ok(a_ev_ready & sn_ev_ready), .ev_ready(b_ev_ready), .ev_ch(ev_ch), .tick(tick),
+    .out_valid(b_ov), .dots(b_dots), .clk_req(b_req));
   neat_snn #(.UNIQUE_BIN_EVENTS(1)) u_snn (
     .clk(clk), .reset(reset),
-    .cfg_valid(cfg_valid & sel_sn), .cfg_ready(sn_cfg_ready), .cfg_addr({6'd0, cfg_addr[9:0]}), .cfg_data(cfg_data),
-    .ev_valid(ev_valid), .ev_ok(fb_ev_ready), .ev_ready(sn_ev_ready), .ev_ch(ev_ch), .tick(tick),
+    .cfg_valid(cfg_valid & sel_sn), .cfg_ready(sn_cfg_ready), .cfg_addr(local_cfg_addr), .cfg_data(cfg_data),
+    .ev_valid(ev_valid), .ev_ok(a_ev_ready & b_ev_ready), .ev_ready(sn_ev_ready), .ev_ch(ev_ch), .tick(tick),
     .out_valid(sn_ov), .out_x(sn_x), .out_y(sn_y), .clk_req(sn_req));
-  assign ev_ready = fb_ev_ready & sn_ev_ready;
+  assign ev_ready = a_ev_ready & b_ev_ready & sn_ev_ready;
 
   // ------------------------------------------------------------------ the output of a bin
-  reg  fb_done, sn_done, ov;
-  wire both = (fb_done | fb_ov) & (sn_done | sn_ov);              // the later of the two parts has its output now
+  // The filter dot products remain stable. The spiking output only lasts one cycle and is captured below.
+  reg a_done, b_done, sn_done;
+  wire complete = (a_done | a_ov) & (b_done | b_ov) & (sn_done | sn_ov);
   always @(posedge clk) begin
-    if (reset) begin fb_done <= 1'b0; sn_done <= 1'b0; ov <= 1'b0; end
+    if (reset | complete) begin a_done <= 1'b0; b_done <= 1'b0; sn_done <= 1'b0; end
     else begin
-      ov <= both;
-      if (both) begin fb_done <= 1'b0; sn_done <= 1'b0; end
-      else begin
-        if (fb_ov) fb_done <= 1'b1;
-        if (sn_ov) sn_done <= 1'b1;
-      end
+      a_done <= a_done | a_ov;
+      b_done <= b_done | b_ov;
+      sn_done <= sn_done | sn_ov;
     end
   end
+  wire [31:0] fb_x, fb_y;
+  wire readout_req;
+  neat_fb_readout #(.UB(UB), .RK3(4), .RK5(7)) u_filter_readout (
+    .clk(clk), .reset(reset), .commit(complete), .dots_a(a_dots), .dots_b(b_dots),
+    .out_valid(out_valid), .out_x(fb_x), .out_y(fb_y), .clk_req(readout_req));
+
   wire cap_clk;
   `NEAT_ICG(u_icg_cap, clk, reset | sn_ov, cap_clk)
   reg signed [SB-1:0] sx_q, sy_q;
@@ -104,6 +108,5 @@ module neat_decoder (
   wire signed [SB+1:0] sy_s = sy_w >>> qy;
   assign out_x = fb_x + {{(30-SB){sx_s[SB+1]}}, sx_s};
   assign out_y = fb_y + {{(30-SB){sy_s[SB+1]}}, sy_s};
-  assign out_valid = ov;
-  assign clk_req = fb_req | sn_req | fb_done | sn_done | ov;
+  assign clk_req = a_req | b_req | sn_req | a_done | b_done | sn_done | readout_req;
 endmodule

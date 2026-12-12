@@ -1,3 +1,4 @@
+// Modified by Hyper Grey from MASIHA's Apache-2.0 release for per-neuron bounds under the unique event protocol.
 `timescale 1ns/1ps
 `include "neat_config.vh"       // generated: NEAT_H, NEAT_V_BITS, NEAT_R, NEAT_HP, NEAT_GROUP;
                                 //            NEAT_WB, NEAT_K1(j), NEAT_K2(r), NEAT_S2(r)
@@ -174,13 +175,16 @@ module neat_snn #(
   // change only when the group gets a new row, so its ROM output changes once per row and stays put otherwise.
   localparam integer NL = 96 + G;                                  // local rows of a group
   localparam integer NA = (NL + 15) / 16;
-  reg  [NA-1:0] ra_ev;
-  reg  [15:0]   rb_ev;
-  integer ia, ib;
-  always @* begin                                                  // an event on channel c selects row c
-    for (ia = 0; ia < NA; ia = ia + 1) ra_ev[ia] = ({1'b0, ev_ch[6:4]} == ia);
-    for (ib = 0; ib < 16; ib = ib + 1) rb_ev[ib] = (ev_ch[3:0] == ib);
-  end
+  wire [NA-1:0] ra_ev;
+  wire [15:0]   rb_ev;
+  genvar ia, ib;
+  // Decode the port continuously, including when the first event keeps ev_ch at its initial value of zero.
+  generate for (ia = 0; ia < NA; ia = ia + 1) begin : g_event_high
+    assign ra_ev[ia] = ({1'b0, ev_ch[6:4]} == ia);
+  end endgenerate
+  generate for (ib = 0; ib < 16; ib = ib + 1) begin : g_event_low
+    assign rb_ev[ib] = (ev_ch[3:0] == ib);
+  end endgenerate
   wire [NG*NA-1:0] ra_all;
   wire [NG*16-1:0] rb_all;
   genvar gc;

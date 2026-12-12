@@ -1,14 +1,15 @@
+// Modified by Hyper Grey from MASIHA's Apache-2.0 release for two filter instances that expose their dot products to the shared readout.
 `timescale 1ns/1ps
-`include "neat_config.vh"       // generated: NEAT_FB_H1, NEAT_FB_H2, NEAT_FB_S0, NEAT_FB_S3, NEAT_FB_S5, NEAT_FB_KHP, NEAT_FB_DB0..3
+`include "neat_config.vh"       // generated: geometry, output shifts and feature dead-bands of both filter banks
 // neat_fb: the filter-bank part of the hybrid decoder. A filter bank before a small network with power-of-two
-// weights (96 -> 20 sums -> 80 filter features -> 96 -> 48, ReLU), with its own read-out and high-pass.
+// weights (96 -> 20 sums -> 80 filter features -> 96 -> 48, ReLU), ending in six read-out dot products.
 //
 // Where it comes from. The circuit is rtl/hyb_fb.v of smallwave's entry SNN-FB (Apache-2.0): the filter channel
 // (neat_fb_ch), the neuron (neat_fb_nrn), the change-only updates of the two layers through one pending mask, the
 // registered one-hot row codes, the sign-magnitude broadcast and the read-out products are theirs, unchanged but for
 // the names. smallwave credit J.d'Arc's GamAM-MLP (Apache-2.0) for the filter bank before a power-of-two network and
 // for the change-only updates. The adder of the neuron (neat_fb_nrn_cone, a netlist of 118 cells under NEAT_SYNTH)
-// is the one of Akshobhya's entry "SNN-FB, lower power" (Apache-2.0), also unchanged but for the names. Ours:
+// is the one of Akshobhya's entry "SNN-FB, lower power" (Apache-2.0), also unchanged but for the names. MASIHA introduced the following changes.
 //   * the input matrix is loaded per session (4 bits per weight, 80 bits per input channel, in flip-flops with an
 //     enable on one configuration clock) and read through a multiplexer by the event's channel; theirs is fixed
 //     logic, the same for the three sessions. The network that runs here is the one of pipeline/fb_train.py, which has one input
@@ -16,7 +17,6 @@
 //   * the module is a decoder part of its own, with the interface of rtl/neat_snn.v: it takes the configuration
 //     words of its address range, accepts an event only when the other part accepts it too (ev_ok), keeps its own
 //     core clock gate and clock request, and ends a bin with one out_valid cycle;
-//   * its read-out has its own high-pass, so that rtl/neat_decoder.v can add the outputs of the two parts;
 //   * a dead-band on the features of the two fast filter stages: a change of one step is not sent to layer 1, it
 //     waits until the feature has moved two steps from the value layer 1 holds (DB0..DB3 below). Theirs sends
 //     every change.
@@ -30,9 +30,8 @@
 //   L1:      for every feature that is sent (|f - ft| >= its block's dead-band; ft: the value last sent):
 //            a1[k] += W1[j][k] * (f[j] - ft[j]); then ft[j] = f[j]
 //   L2:      h1 = clamp((a1 + 8) >> 4, 0, 127); for every h1 that changed: a2 += W2 * dh1; then h1o = h1
-//   out:     h2 likewise; for every changed h2: u[t][axis] += w_ro[t][k][axis] * dh2  (t = taps 0, 3, 5)
-//            Z3 += u3 - (Z3>>>3), Z5 += u5 - (Z5>>>5);  y = (u0>>>S0) + (Z3>>>S3) + (Z5>>>S5)
-//            out = y - (lp >>> HP);  lp += out          (in the out_valid cycle)
+//   out:     h2 likewise; for every changed h2: u[t][axis] += w_ro[t][k][axis] * dh2  (t = taps with shifts 0, 4, 7)
+//   joint read-out: add the dot products of the two banks before applying the shared temporal read-out.
 // Cycles per bin: 6 and one for every sent feature, changed h1 and changed h2 (27 to 33 on the test data).
 //
 // Configuration (cfg_ready is always 1): word 3 r + w (r = 0..95, w = 0..2) holds the weights 8 w .. 8 w + 7 of
@@ -211,48 +210,6 @@ module neat_fb_nrn #(parameter integer AW = 16, parameter integer DB = 8) (
   always @(posedge clk) acc <= d;
 endmodule
 
-// A non-reset 8-bit PoT change is at most 1020 in magnitude. The upper
-// six bits of a 16-bit sum therefore change by at most one modulo 64.
-// Gate those bits in groups of eight whenever bit ten changes in any lane.
-module neat_fb_accumulators #(parameter integer N = 96, AW = 16, DB = 8) (
-  input wire clk, reset,
-  input wire [3*N-1:0] code,
-  input wire d_sign,
-  input wire [DB-1:0] d_mag,
-  output wire [AW*N-1:0] acc
-);
-  genvar i, g, k;
-  generate
-    if (AW == 16 && DB == 8) begin : g_split
-      wire [16*N-1:0] next_acc;
-      wire [N-1:0] high_change;
-      for (i = 0; i < N; i = i + 1) begin : g_low
-        reg [9:0] low;
-        neat_fb_nrn_cone #(.AW(16), .DB(8)) u_c (.acc(acc[16*i +: 16]), .code(code[3*i +: 3]),
-          .d_sign(d_sign), .d_mag(d_mag), .reset(reset), .d(next_acc[16*i +: 16]));
-        assign high_change[i] = acc[16*i+10] ^ next_acc[16*i+10];
-        always @(posedge clk) low <= next_acc[16*i +: 10];
-        assign acc[16*i +: 10] = low;
-      end
-      for (g = 0; g < (N + 7) / 8; g = g + 1) begin : g_group
-        localparam integer FIRST = 8*g, WIDTH = ((N - FIRST) < 8) ? (N - FIRST) : 8;
-        wire high_clk;
-        `NEAT_FB_ICG(u_icg_upper, clk, (reset | (|high_change[FIRST +: WIDTH])), high_clk)
-        for (k = FIRST; k < FIRST + WIDTH; k = k + 1) begin : g_high
-          reg [5:0] high;
-          always @(posedge high_clk) high <= next_acc[16*k+10 +: 6];
-          assign acc[16*k+10 +: 6] = high;
-        end
-      end
-    end else begin : g_shared
-      for (i = 0; i < N; i = i + 1) begin : g_elem
-        neat_fb_nrn #(.AW(AW), .DB(DB)) u_n (.clk(clk), .reset(reset), .code(code[3*i +: 3]),
-          .d_sign(d_sign), .d_mag(d_mag), .acc(acc[AW*i +: AW]));
-      end
-    end
-  endgenerate
-endmodule
-
 // one channel of the filter bank: 4 cascaded leaky stages + 1 slow stage, all in one cycle; 4 features out.
 // Each stage in "gain form" (as in pipeline/intfb.py): z += in - (z >>> K); S = z >>> K (z holds S and its remainder,
 // so the small inputs are not lost). Stage 0 and the slow stage 4 take x << XS, stage i the new S of stage i-1.
@@ -298,13 +255,12 @@ module neat_fb_ch #(
 endmodule
 
 module neat_fb #(
+  parameter integer BANK_B = 0,
   parameter integer NIN = 96, P = 20, H1 = `NEAT_FB_H1, H2 = `NEAT_FB_H2,
   parameter integer WB = 4,                           // bits of a weight of the input matrix
   parameter integer AIB = 13, SB = 16, XS = 8, FB = 8,
   parameter integer AW1 = 16, AW2 = 16, HS = 4, HB = 7,
-  parameter integer UB = 24, RK3 = 3, RK5 = 5,
-  parameter integer S0 = `NEAT_FB_S0, S3 = `NEAT_FB_S3, S5 = `NEAT_FB_S5,
-  parameter integer HP = `NEAT_FB_KHP,                // output high-pass shift (0: none)
+  parameter integer UB = 24,
   parameter integer DB0 = `NEAT_FB_DB0, DB1 = `NEAT_FB_DB1,   // dead-bands of the feature blocks G0, G1, G3, LP:
   parameter integer DB2 = `NEAT_FB_DB2, DB3 = `NEAT_FB_DB3    // the smallest change of a feature that is sent to layer 1
 )(
@@ -319,9 +275,8 @@ module neat_fb #(
   output wire        ev_ready,
   input  wire [6:0]  ev_ch,       // 0..95
   input  wire        tick,        // one-cycle pulse after the last event of the bin
-  output wire        out_valid,   // one cycle per bin
-  output wire [31:0] out_x,
-  output wire [31:0] out_y,
+  output wire        out_valid,   // one cycle per bin when the final dot products are available
+  output wire [6*UB-1:0] dots,     // low to high: u0x, u0y, u3x, u3y, u5x, u5y
   output wire        clk_req      // 0: the clock may be stopped
 );
   localparam integer F = 4 * P;                       // features
@@ -330,11 +285,9 @@ module neat_fb #(
   localparam integer NWI = NIN * WPR;                 // words of the input matrix
   localparam integer NRO = (48 * H2 + 31) / 32;       // words of the read-out bytes
   localparam integer NCW = NWI + NRO;
-  localparam integer YB = UB + RK5;                   // bits of the output before the high-pass
   localparam [2:0] F_IDLE = 0, F_FILT = 1, F_LD1 = 2, F_RUN1 = 3, F_CM1 = 4, F_RUN2 = 5, F_CM2 = 6, F_RUN3 = 7;
   reg  [2:0] st;                                      // written on core_clk
-  reg        f_out;                                   // the output cycle (Z3, Z5, commit of h2)
-  reg        done_q;                                  // the out_valid cycle (high-pass)
+  reg        f_out;                                   // the output cycle (commit of h2)
   reg        rq_in, rq1, rq2, rq3;                    // a row / product is added at the next edge
 
   // ------------------------------------------------ always-on domain (clk), as in rtl/neat_snn.v
@@ -342,7 +295,7 @@ module neat_fb #(
   wire       en_q, tick_q;                            // the same a few ns later (hold, rtl/neat_hold.v)
   neat_hold u_h_en   (.a(en_r),   .y(en_q));
   neat_hold u_h_tick (.a(tick_r), .y(tick_q));
-  wire       idle      = (st == F_IDLE) & ~f_out & ~done_q;
+  wire       idle      = (st == F_IDLE) & ~f_out;
   wire       tick_now  = tick | tick_q;
   wire       start     = idle & tick_now;             // the core takes the tick at this clock edge, if it is clocked
   wire       tick_take = start & en_q;
@@ -521,17 +474,16 @@ module neat_fb #(
   end
   wire [3*H1-1:0] code1;
   wire [3*H2-1:0] code2;
-  neat_fb_rom_l1 u_r1 (.ra(ra1), .rb(rb1), .w(code1));
-  neat_fb_rom_l2 u_r2 (.ra(ra2), .rb(rb2), .w(code2));
+  generate if (BANK_B) begin : g_rom_b
+    neat_fb2_rom_l1 u_r1 (.ra(ra1), .rb(rb1), .w(code1));
+    neat_fb2_rom_l2 u_r2 (.ra(ra2), .rb(rb2), .w(code2));
+  end else begin : g_rom_a
+    neat_fb_rom_l1 u_r1 (.ra(ra1), .rb(rb1), .w(code1));
+    neat_fb_rom_l2 u_r2 (.ra(ra2), .rb(rb2), .w(code2));
+  end endgenerate
   wire m1_clk, m2_clk;
   `NEAT_FB_ICG(u_icg_m1, core_clk, reset | rq1, m1_clk)
-  wire [AW1*H1-1:0] acc1;
-  neat_fb_accumulators #(.N(H1), .AW(AW1), .DB(FB)) u_acc1 (
-    .clk(m1_clk), .reset(reset), .code(code1), .d_sign(ds1), .d_mag(dm1), .acc(acc1));
   `NEAT_FB_ICG(u_icg_m2, core_clk, reset | rq2, m2_clk)
-  wire [AW2*H2-1:0] acc2;
-  neat_fb_accumulators #(.N(H2), .AW(AW2), .DB(FB)) u_acc2 (
-    .clk(m2_clk), .reset(reset), .code(code2), .d_sign(ds2), .d_mag(dm2), .acc(acc2));
   // ReLU with operand isolation: the logic sees the sums only while the next layer reads them
   wire iso1 = (st == F_CM1) | run2 | (st == F_CM2);
   wire iso2 = (st == F_CM2) | run3 | f_out;
@@ -549,7 +501,9 @@ module neat_fb #(
     .clk(core_clk), .reset(reset), .commit(st == F_CM2), .changed(nz_h1), .value(h1), .snapshot(h1o_w));
   genvar gk;
   generate for (gk = 0; gk < H1; gk = gk + 1) begin : g_l1
-    wire signed [AW1-1:0] a = acc1[AW1*gk +: AW1];
+    wire signed [AW1-1:0] a;
+    neat_fb_nrn #(.AW(AW1), .DB(FB)) u_n (.clk(m1_clk), .reset(reset), .code(code1[3*gk +: 3]), .d_sign(ds1),
+      .d_mag(dm1), .acc(a));
     assign h1[HB*gk +: HB] = relu(a & {AW1{iso1}});
     assign nz_h1[gk] = (h1[HB*gk +: HB] != h1o_w[HB*gk +: HB]);
   end endgenerate
@@ -557,7 +511,9 @@ module neat_fb #(
   neat_fb_snapshot #(.N(H2), .BITS(HB)) u_h2_snapshot (
     .clk(core_clk), .reset(reset), .commit(f_out), .changed(nz_h2), .value(h2), .snapshot(h2o_w));
   generate for (gk = 0; gk < H2; gk = gk + 1) begin : g_l2
-    wire signed [AW2-1:0] a = acc2[AW2*gk +: AW2];
+    wire signed [AW2-1:0] a;
+    neat_fb_nrn #(.AW(AW2), .DB(FB)) u_n (.clk(m2_clk), .reset(reset), .code(code2[3*gk +: 3]), .d_sign(ds2),
+      .d_mag(dm2), .acc(a));
     assign h2[HB*gk +: HB] = relu(a & {AW2{iso2}});
     assign nz_h2[gk] = (h2[HB*gk +: HB] != h2o_w[HB*gk +: HB]);
   end endgenerate
@@ -574,7 +530,7 @@ module neat_fb #(
       s3w = s3w | (ro_w[48*i +: 48]  & {48{g3[i]}});
     end
   end
-  wire p_clk3, u_clk, o_clk;
+  wire p_clk3, u_clk;
   `NEAT_FB_ICG(u_icg_p3, core_clk, reset | (run3 & any), p_clk3)
   reg signed [HB:0] pd;                               // the change of the selected h2
   reg [47:0] pw;                                      // its six read-out weights
@@ -583,37 +539,22 @@ module neat_fb #(
     pw <= reset ? 0 : s3w;
   end
   `NEAT_FB_ICG(u_icg_u, core_clk, reset | rq3, u_clk)
-  wire signed [UB-1:0] u [0:5];                       // u0x u0y u3x u3y u5x u5y
   genvar gt;
   generate for (gt = 0; gt < 6; gt = gt + 1) begin : g_u
     wire signed [HB+8:0] pr = pd * $signed(pw[8*gt +: 8]);
     reg  signed [UB-1:0] ur;
     always @(posedge u_clk) ur <= reset ? {UB{1'b0}} : ur + {{(UB-HB-9){pr[HB+8]}}, pr};
-    assign u[gt] = ur;
+    assign dots[UB*gt +: UB] = ur;
   end endgenerate
-  // output taps, once per bin in the output cycle, as the joint read-out of the pipeline (floor-leak integrators in
-  // gain form, like the spiking read-out): Z3 += u3 - (Z3 >>> 3), Z5 += u5 - (Z5 >>> 5); y = (u0 >>> S0) + (Z3 >>> S3)
-  // + (Z5 >>> S5), the shifts S0, S3, S5 fitted by the pipeline (shared by the sessions)
-  `NEAT_FB_ICG(u_icg_o, core_clk, reset | f_out, o_clk)
-  reg signed [UB+RK5-1:0] z3x, z3y, z5x, z5y;
-  always @(posedge o_clk) begin
-    if (reset) begin z3x <= 0; z3y <= 0; z5x <= 0; z5y <= 0; end
-    else begin
-      z3x <= z3x - (z3x >>> RK3) + u[2]; z3y <= z3y - (z3y >>> RK3) + u[3];
-      z5x <= z5x - (z5x >>> RK5) + u[4]; z5y <= z5y - (z5y >>> RK5) + u[5];
-    end
-  end
-  wire signed [YB-1:0] yx = (u[0] >>> S0) + (z3x >>> S3) + (z5x >>> S5);
-  wire signed [YB-1:0] yy = (u[1] >>> S0) + (z3y >>> S3) + (z5y >>> S5);
 
   // ------------------------------------------------ control (core_clk)
   always @(posedge core_clk) begin
     if (reset) begin
-      st <= F_IDLE; f_out <= 1'b0; done_q <= 1'b0; rq_in <= 1'b0; rq1 <= 1'b0; rq2 <= 1'b0; rq3 <= 1'b0;
+      st <= F_IDLE; f_out <= 1'b0; rq_in <= 1'b0; rq1 <= 1'b0; rq2 <= 1'b0; rq3 <= 1'b0;
     end else begin
       rq_in <= ev_take;
       rq1 <= run1 & any; rq2 <= run2 & any; rq3 <= run3 & any;
-      f_out <= 1'b0; done_q <= f_out;
+      f_out <= 1'b0;
       case (st)
         F_IDLE: if (start) st <= F_FILT;              // the last event's row is added at this edge too
         F_FILT: st <= F_LD1;
@@ -627,14 +568,61 @@ module neat_fb #(
       endcase
     end
   end
-  assign out_valid = done_q;
+  assign out_valid = f_out;
+endmodule
 
-  // ------------------------------------------------ output: optional high-pass, as in rtl/neat_snn.v
-  // out = y - mean(y), the mean a leaky running average with time constant 2^HP bins. lp holds the mean scaled by
-  // 2^HP and is updated once per bin, at the end of the out_valid cycle. The output is registered at the same edge
-  // and holds until the next bin: rtl/neat_decoder.v reads it when both parts are done.
+// The projection networks maintain separate dot products. Sum those signed values before updating their shared
+// integrators so right shifts round only once. The controller commits once all branches have finished the bin.
+module neat_fb_readout #(
+  parameter integer UB = 24, RK3 = 3, RK5 = 5,
+  parameter integer S0 = `NEAT_FB_S0, S3 = `NEAT_FB_S3, S5 = `NEAT_FB_S5,
+  parameter integer HP = `NEAT_FB_KHP
+)(
+  input  wire            clk,
+  input  wire            reset,
+  input  wire            commit,
+  input  wire [6*UB-1:0] dots_a,
+  input  wire [6*UB-1:0] dots_b,
+  output wire            out_valid,
+  output wire [31:0]     out_x,
+  output wire [31:0]     out_y,
+  output wire            clk_req
+);
+  // Two banks of 48 activations (0..127) with signed 8-bit coefficients produce dot products of magnitude
+  // at most 1,560,576. The coupled dot products and 128-bin integrator fit in the existing head widths.
+  localparam integer YB = UB + 5;
+  wire signed [UB:0] u [0:5];
+  genvar gt;
+  generate for (gt = 0; gt < 6; gt = gt + 1) begin : g_sum
+    wire signed [UB-1:0] a = dots_a[UB*gt +: UB];
+    wire signed [UB-1:0] b = dots_b[UB*gt +: UB];
+    assign u[gt] = $signed({a[UB-1], a}) + $signed({b[UB-1], b});
+  end endgenerate
+
+  reg hp_pending, valid_q;
+  always @(posedge clk) begin
+    if (reset) begin hp_pending <= 1'b0; valid_q <= 1'b0; end
+    else begin hp_pending <= commit; valid_q <= hp_pending; end
+  end
+  assign out_valid = valid_q;
+  assign clk_req = commit | hp_pending | valid_q;
+
+  wire o_clk;
+  `NEAT_FB_ICG(u_icg_o, clk, reset | commit, o_clk)
+  reg signed [YB-1:0] z3x, z3y, z5x, z5y;
+  always @(posedge o_clk) begin
+    if (reset) begin z3x <= 0; z3y <= 0; z5x <= 0; z5y <= 0; end
+    else begin
+      z3x <= z3x - (z3x >>> RK3) + u[2]; z3y <= z3y - (z3y >>> RK3) + u[3];
+      z5x <= z5x - (z5x >>> RK5) + u[4]; z5y <= z5y - (z5y >>> RK5) + u[5];
+    end
+  end
+  wire signed [YB-1:0] yx = (u[0] >>> S0) + (z3x >>> S3) + (z5x >>> S5);
+  wire signed [YB-1:0] yy = (u[1] >>> S0) + (z3y >>> S3) + (z5y >>> S5);
+
+  // Output and mean are clocked once per bin, after the integrator update.
   wire o2_clk;
-  `NEAT_FB_ICG(u_icg_o2, core_clk, reset | done_q, o2_clk)
+  `NEAT_FB_ICG(u_icg_o2, clk, reset | hp_pending, o2_clk)
   reg  signed [YB:0] ox, oy;
   generate if (HP > 0) begin : g_hp
     reg  signed [YB+HP-1:0] lpx, lpy;

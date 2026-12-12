@@ -1,3 +1,4 @@
+// Modified by Hyper Grey from MASIHA's Apache-2.0 release for a conditional positive clamp based on the membrane voltage bound.
 // The neuron datapath as one combinational module: one adder for the row add (v + w, the weight sign-extended) and
 // for the leak (v - (v >>> K1)), saturation at V_BITS bits, the fire bit of the leak cycle and the reset of a neuron
 // that fired; d is the next membrane, zero in reset.

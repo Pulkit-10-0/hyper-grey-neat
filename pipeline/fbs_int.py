@@ -1,3 +1,4 @@
+# Modified by Hyper Grey from MASIHA's Apache-2.0 release for longer readout traces and a two-unit threshold on the slowest trace.
 """Integer model of the filter-bank part (rtl/neat_fb.v), bin by bin as the circuit computes it (numpy, int64 only).
 
 The circuit of the filter-bank part is built on rtl/hyb_fb.v of smallwave's entry SNN-FB (Apache-2.0), and the
@@ -15,8 +16,8 @@ Per 4 ms bin, in order:
             feature has moved two steps from what layer 1 holds. DB_j = 1 (every change is sent) for S_4 and S_5.
  4 layer 1  a1 = g @ W1   (W1 in {0, +-1, +-2, +-4});  h1 = clip((a1 + 8) >> 4, 0, 127)
  5 layer 2  a2 = h1 @ W2  (same weight set);           h2 = clip((a2 + 8) >> 4, 0, 127)
- 6 read-out u_t = h2 @ V_t for the taps t = 0, 3, 5 (V: 8-bit weights of the session);
-            Z3 += u_3 - (Z3 >> 3);  Z5 += u_5 - (Z5 >> 5);  y = (u_0 >> S0) + (Z3 >> S3) + (Z5 >> S5)
+ 6 read-out u_t = h2 @ V_t for the taps t = 0, 4, 7 (V: 8-bit weights of the session);
+            Z3 += u_3 - (Z3 >> 4);  Z5 += u_5 - (Z5 >> 7);  y = (u_0 >> S0) + (Z3 >> S3) + (Z5 >> S5)
  7 high-pass out = y - (L >> hp);  L += out
 """
 import numpy as np
@@ -25,8 +26,8 @@ K = (3, 4, 5, 6, 8)        # leak shifts of the four cascaded stages and of the 
 QS = (8, 7, 7, 6)          # feature scales
 TAPS = (0, 1, 3, 4)        # the stages whose outputs are features
 F_BITS = 8
-DB = (2, 2, 1, 1)          # dead-band of the feature blocks, in the order of TAPS: the smallest change that is sent
-RK = (3, 5)                # leak shifts of the two read-out integrators
+DB = (2, 2, 1, 2)          # dead-band of the feature blocks, in the order of TAPS: the smallest change that is sent
+RK = (4, 7)                # leak shifts of the two read-out integrators
 
 
 def imm(a, b):

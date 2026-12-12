@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
+# Modified by Hyper Grey from MASIHA's Apache-2.0 release for separate filter seeds, independent output files and selection of permitted data.
 """Training of the filter-bank network of the hybrid decoder.
 
 This file is pipeline/train.py of J.d'Arc's GamAM-MLP entry to the NEAT Open Hardware Challenge
 (submissions/jdarc_1 of the challenge repository, Apache-2.0), with three changes:
   * after the quantisation-aware training it saves the network (the per-session input projections and the two
     shared layers) as models/fb_net.npz and stops. The read-out of the hybrid is fitted over both parts in
-    pipeline/hybrid_export.py, which also uses the integer functions of this file;
+    pipeline/fit.py using helpers from pipeline/dual_refit.py;
   * the input projection is trained for 4 bits: integers -7..7 in units of 1/16 (WIN_QMAX; it was -31..31). The
     circuit stores 4 bits per weight;
   * half of the weights of each hidden matrix are held at zero (SPARS): in the quantiser the smallest weights of a
@@ -382,6 +383,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("data_dir", type=Path)
     ap.add_argument("sessions", nargs="*", default=list(SESSIONS))
+    ap.add_argument("--seed", type=int, default=SEED)
+    ap.add_argument("--output", type=Path, default=Path(__file__).resolve().parent.parent / "models/fb_net.npz")
     a = ap.parse_args()
     sessions = list(a.sessions)
     t0 = time.time()
@@ -389,26 +392,30 @@ def main():
     # Load training and validation splits
     X_all, Y_norm, tv_data = [], [], []
     for s in sessions:
-        d = np.load(a.data_dir / f"{s}.npz")
-        ind_tr = d["ind_train"]
-        ind_va = d["ind_val"]
-        lo, hi = int(ind_tr[0]), int(ind_va[-1]) + 1
-        sp_tv = (d["spikes"][lo:hi] > 0).astype(np.uint8)
-        vel_tv = d["vel"][lo:hi].astype(np.float64)
+        with np.load(a.data_dir / f"{s}.npz", allow_pickle=False) as d:
+            ind_tr, ind_va = d["ind_train"], d["ind_val"]
+            lo, hi = int(ind_tr[0]), int(ind_va[-1]) + 1
+            if not (lo == 0 and int(ind_va[0]) == int(ind_tr[-1]) + 1
+                    and np.all(np.diff(ind_tr) == 1) and np.all(np.diff(ind_va) == 1)):
+                raise ValueError(f"{s}: expected consecutive training and validation blocks starting at bin zero")
+            sp_tv = (d["spikes"][lo:hi] > 0).astype(np.uint8)
+            vel_tv = d["vel"][lo:hi].astype(np.float64)
         ys = vel_tv.std(0)
+        if not np.isfinite(vel_tv).all() or np.any(ys <= 0):
+            raise ValueError(f"{s}: training and validation velocities must be finite with nonzero variation")
         X_all.append(build_basis_tv(sp_tv, KS, QS))
         Y_norm.append(torch.from_numpy((vel_tv / ys).astype(np.float32)))
         tv_data.append((sp_tv, vel_tv, ind_tr - lo, ind_va - lo))
 
-    print(f"Prepared train+val bases in {time.time() - t0:.1f}s; training seed={SEED}...", flush=True)
-    torch.manual_seed(SEED)
-    np.random.seed(SEED)
+    print(f"Prepared train+val bases in {time.time() - t0:.1f}s; training seed={a.seed}...", flush=True)
+    torch.manual_seed(a.seed)
+    np.random.seed(a.seed)
     nS = len(sessions)
     L, warm, B_sz = 256, 48, 16
     model = GamAMPoT3(nS, P, H1, H2, RK3, RK5, DROP, L=L)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=STEPS, eta_min=1.5e-4)
-    gen = torch.Generator().manual_seed(1000 + SEED)
+    gen = torch.Generator().manual_seed(1000 + a.seed)
     ema = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
     for st in range(STEPS):
@@ -438,14 +445,13 @@ def main():
         W2_int = (PoT3GridQuant.apply(model.W2, 1.0 / 16.0) * 16.0).round().numpy().astype(np.int32)
 
     print(f"Finished QAT in {time.time() - t0:.1f}s", flush=True)
-    out_dir = Path(__file__).resolve().parent.parent / "models"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    np.savez(out_dir / "fb_net.npz", Win=Win_int, W1=W1_int, W2=W2_int, sessions=np.array(sessions),
+    a.output.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(a.output, Win=Win_int, W1=W1_int, W2=W2_int, sessions=np.array(sessions),
              meta_json=np.array(json.dumps({"P": P, "H1": H1, "H2": H2, "ks": list(KS), "qs": list(QS), "rk3": RK3,
-                                            "rk5": RK5, "khp": KHP, "seed": SEED, "steps": STEPS,
+                                            "rk5": RK5, "khp": KHP, "seed": a.seed, "steps": STEPS,
                                             "win_qmax": WIN_QMAX, "sparsity": SPARS})))
-    print(f"Saved {out_dir / 'fb_net.npz'}", flush=True)
-    return                                           # the hybrid fits its read-out in hybrid_export.py
+    print(f"Saved {a.output}", flush=True)
+    return                                           # the hybrid fits its read-out in fit.py
     save_dict = {
         "W1": W1_int,
         "W2": W2_int,

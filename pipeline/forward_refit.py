@@ -12,15 +12,15 @@ from export import SESSIONS, joint_network
 from snn_m2 import M2, output_shifts, readout_only
 
 
-SPIKE_TAPS = (4, 6)
-FILTER_TAPS = (0, 3, 5)
+SPIKE_TAPS = (3, 5)
+FILTER_TAPS = (0, 4, 7)
 HIGHPASS = 11
 BLOCK = 4096
-STRIDE = 3
+STRIDE = 4
 WINDOWS = (8, 4)
 FIT_SETTINGS = {
     "indy_20160622_01": (1.7, 0.1),
-    "indy_20160630_01": (1.7, 0.1),
+    "indy_20160630_01": (1.7, 0.3),
     "indy_20170131_02": (0.0, 0.3),
 }
 
@@ -70,10 +70,8 @@ def feature_windows(raster, hidden, labels, windows):
         yield bins, gram, cross, features_sum, label_sum
 
 
-def fit(session, blocks):
-    age, penalty = FIT_SETTINGS[session]
-    windows = [moment for (spikes, hidden, labels), count in zip(blocks, WINDOWS, strict=True)
-               for moment in feature_windows(spikes, hidden, labels, count)]
+def fit_windows(windows, filter_width, settings):
+    age, penalty = settings
     counts = np.array([row[0] for row in windows])
     centers = (counts.cumsum() - counts / 2) / counts.sum() - 0.5
     factors = np.exp(age * centers)
@@ -84,16 +82,23 @@ def fit(session, blocks):
     gram -= np.outer(features_sum, features_sum / count)
     cross -= np.outer(features_sum, label_sum / count)
     weights = np.linalg.solve(gram + np.diag(penalty * np.maximum(gram.diagonal(), 1e-12)), cross)
-    filter_size = len(FILTER_TAPS) * blocks[0][1].shape[1]
+    filter_size = len(FILTER_TAPS) * filter_width
     return weights[filter_size:].reshape(len(SPIKE_TAPS), -1, 2), weights[:filter_size].reshape(len(FILTER_TAPS), -1, 2)
 
 
-def quantize(spiking, filtered, spike_scales, filter_scales):
+def fit(session, blocks):
+    windows = [moment for (spikes, hidden, labels), count in zip(blocks, WINDOWS, strict=True)
+               for moment in feature_windows(spikes, hidden, labels, count)]
+    return fit_windows(windows, blocks[0][1].shape[1], FIT_SETTINGS[session])
+
+
+def quantize(spiking, filtered, spike_scales, filter_scales, mix=None):
     spike_weights = spiking * (2.0 ** spike_scales[:, None, None])
     filter_weights = filtered * (2.0 ** filter_scales[:, None, None])
     max_spike = np.abs(spike_weights).max(axis=(0, 1))
     max_filter = np.abs(filter_weights).max(axis=(0, 1))
-    shifts = np.rint(np.log2(max_filter / max_spike * 2047 / 127) + 2).clip(0, 15).astype(np.int64)
+    shifts = (np.rint(np.log2(max_filter / max_spike * 2047 / 127) + 2).clip(0, 15).astype(np.int64)
+              if mix is None else mix)
     gain = np.maximum(max_filter / 127, max_spike * 2.0 ** (shifts - 2) / 2047)
     q_spike = np.rint(spike_weights * 2.0 ** (shifts - 2) / gain).clip(-2047, 2047).astype(np.int16)
     q_filter = np.rint(filter_weights / gain).clip(-127, 127).astype(np.int8)
@@ -123,6 +128,11 @@ def main():
     params = {key: torch.cat([checkpoint["params"][key] for checkpoint in checkpoints])
               for key in ("w1", "wr", "bias")}
     input_weights, recurrent, k1, biases = joint_network(params, torch.cat([part["k1"] for part in checkpoints]))
+    # Match the published Akshobhya_2 export's signed weights at 8-unit resolution.
+    input_weights, recurrent = (
+        np.clip(np.rint(matrix / 8) * 8, -120, 120).astype(np.int64)
+        for matrix in (input_weights, recurrent)
+    )
     filt = np.load(args.fb_net, allow_pickle=False)
     meta = json.loads(str(filt["meta_json"]))
     assert tuple(meta["ks"]) == filter_model.K and tuple(meta["qs"]) == filter_model.QS
