@@ -11,21 +11,33 @@ from forward_refit import (FILTER_TAPS, SPIKE_TAPS, HIGHPASS, WINDOWS, calibrati
                            feature_windows, quantize)
 from snn_m2 import M2
 from dual_refit import load_bank, session_blocks, exact_outputs
+from thin import statistics, prune
 from recipe import ALTERNATE_SEED, SETTINGS, WARM
 
 FILTER_SCALES = np.array([0, 2, 4], dtype=np.int64)
 SPIKE_SCALES = np.array([0, 0], dtype=np.int64)
 
 
-def solve(windows, settings):
+def solve(windows, settings, n):
     """Treat all history taps of one cell as a group when regularizing its response."""
     sizes = np.array([m[0] for m in windows])
     center = (sizes.cumsum() - sizes / 2) / sizes.sum() - .5
     factors = np.exp(1.7 * center)
     count, gram, cross, xs, ys = (
         sum(weight * data for weight, data in zip(factors, column, strict=True))
-        for column in zip(*windows, strict=True)
+        for column in zip(*(row[:5] for row in windows), strict=True)
     )
+    if n > 350000:
+        # Two loss functions share a covariance penalty fitted to the original training moments.
+        unweighted = np.zeros_like(windows[0][5])
+        unweighted[:-3, :-3] = gram
+        unweighted[:-3, -3:-1] = cross
+        unweighted[:-3, -1] = xs
+        unweighted[-1, :-3] = xs
+        unweighted[-1, -3:-1] = ys
+        unweighted[-1, -1] = count
+        tilted = sum(w * row[5] for w, row in zip(factors, windows, strict=True))
+        tilted *= count / tilted[-1, -1]
     gram -= np.outer(xs, xs / count)
     cross -= np.outer(xs, ys / count)
     pressure_f, corr_f, pressure_s, corr_s, floor = settings
@@ -44,7 +56,34 @@ def solve(windows, settings):
             for j, y in enumerate(group):
                 if i != j:
                     penalty[x, y] = pressure * corr * gram[x, y]
-    coefficients = np.linalg.solve(gram + penalty, cross)
+        # A cell and all its taps get the same multiplier. The new weights have mean one.
+        strength = None
+        if n > 350000:
+            strength = np.repeat(np.diag(gram)[group[0], None], 2, axis=1)
+            exponent = 0.7
+        elif n > 160000 and len(group) == 2:
+            strength = (cross[group] ** 2 / np.diag(gram)[group, None].clip(1e-9)).sum(0)
+            exponent = 0.55
+        if strength is not None:
+            relative = strength / strength.mean(0).clip(1e-12)
+            factors_by_cell = (0.25 + relative.mean(1)) ** (-exponent)
+            factors_by_cell /= factors_by_cell.mean()
+            for first in group:
+                for second in group:
+                    penalty[first, second] *= factors_by_cell
+    if 160000 < n <= 350000:
+        penalty *= 1.6
+    if n > 350000:
+        # Keep the raw mean and feature cross-moments for each coordinate separate.
+        solution = []
+        for j, sign in enumerate((1., -1.)):
+            moment = unweighted + (0.35 * sign) * (tilted - unweighted)
+            g = moment[:-3, :-3] - np.outer(moment[:-3, -1], moment[-1, :-3] / moment[-1, -1])
+            c = moment[:-3, j - 3] - moment[:-3, -1] * (moment[-1, j - 3] / moment[-1, -1])
+            solution.append(np.linalg.solve(g + penalty, c))
+        coefficients = np.column_stack(solution)
+    else:
+        coefficients = np.linalg.solve(gram + penalty, cross)
     return coefficients[288:].reshape(2, 240, 2), coefficients[:288].reshape(3, 96, 2)
 
 
@@ -77,13 +116,17 @@ def main():
     banks = {k: primary[k] for k in ("W1", "W2", "meta_json")}
     banks.update({k + "_alt": alternate[k] for k in ("W1", "W2", "meta_json")})
     banks["S"] = FILTER_SCALES
+    rates = []
     for i, name in enumerate(SESSIONS):
         net = M2(w1, wr, biases[i], np.zeros((2,240,2)), leaks, SPIKE_TAPS, SPIKE_SCALES, 256, 14, 0, 12)
         blocks = session_blocks(a.data / (name + ".npz"), net, (primary, alternate), i)
+        rates.append(statistics(a.data / (name + ".npz"), blocks))
+        n_fit = sum(len(labels) for _, _, labels in blocks)
+        sd = np.vstack([labels for _, _, labels in blocks]).std(0) if n_fit > 350000 else None
         moments = [m for (packed, hidden, labels), n in zip(blocks, WINDOWS, strict=True)
-                   for m in feature_windows(np.unpackbits(packed, axis=1), hidden, labels, n)]
-        settings = SETTINGS(sum(len(labels) for _, _, labels in blocks))
-        ws, wf = solve(moments, settings)
+                   for m in feature_windows(np.unpackbits(packed, axis=1), hidden, labels, n, sd)]
+        settings = SETTINGS(n_fit)
+        ws, wf = solve(moments, settings, n_fit)
         q = quantize(ws, wf, SPIKE_SCALES, FILTER_SCALES)
         check_bounds(q[1])
         raw, targets = exact_outputs(blocks, q, SPIKE_SCALES, FILTER_SCALES)
@@ -100,6 +143,7 @@ def main():
             banks[f"{name}__{tag}"] = value
         print(name, "fit", len(targets), "allowed bins", flush=True)
         del moments, blocks
+    prune(a.out, SESSIONS, rates, 0, 8, False)
     np.savez(a.out/"fb.npz", **banks)
 
 

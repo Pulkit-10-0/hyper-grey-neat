@@ -215,6 +215,8 @@ module neat_snn #(
   // ------------------------------------------------------------------ the neurons
   wire [8*H-1:0] w_rom;
   neat_rom u_rom (.ra(ra_all), .rb(rb_all), .w(w_rom));
+  // A disconnected neuron has no drive, bias or outgoing recurrence in any image.
+  localparam [H-1:0] ACTIVE_NEURONS = `NEAT_LIVE;
   wire [H-1:0]  fire;
   genvar gg, gj, gb;
   generate
@@ -222,6 +224,8 @@ module neat_snn #(
       reg  [V_BITS-1:0] v;
       wire [V_BITS-1:0] d;                                        // the next membrane (rtl/neat_neuron.v)
       wire [V_BITS-1:0] vd;                                       // the membrane as the neuron's logic sees it
+      wire n_clk;
+      if (ACTIVE_NEURONS[gj]) begin : live
       // Hold: at the fast corner the flow's repair wants every flip-flop-to-flip-flop path at least 0.3 ns longer than
       // the clock uncertainty of 0.25 ns. A membrane's loop through its own neuron is shorter, and the repair would put
       // delay cells inside the neuron's logic, where they switch with every glitch of an update. One delay cell per
@@ -244,9 +248,14 @@ module neat_snn #(
       neat_nrn #(.K1(`NEAT_K1(gj)), .V_BITS(V_BITS), .TH_LOG(TH_LOG),
                  .OMIT_POS_CLAMP(POS_CLAMP_SAFE[gj])) u_n (.v(vd), .wr(w_rom[8*gj +: 8]),
         .wb(cfg_b[8*gj +: 8]), .bias_q(bias_q & n_bnz), .leak(leak & n_vnz), .reset(reset), .d(d), .fire(fire[gj]));
-      wire n_clk;
       `NEAT_ICG(u_icg_n, core_clk, n_en, n_clk)
       always @(posedge n_clk) v <= d;
+      end else begin : removed
+        assign n_clk = 1'b0;
+        assign d = {V_BITS{1'b0}};
+        assign vd = {V_BITS{1'b0}};
+        assign fire[gj] = 1'b0;
+      end
     end
   endgenerate
 

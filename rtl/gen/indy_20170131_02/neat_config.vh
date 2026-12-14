@@ -12,7 +12,8 @@
 `define NEAT_K1(j) ((j) < 27 ? 4 : ((j) < 54 ? 5 : ((j) < 80 ? 6 : ((j) < 107 ? 4 : ((j) < 134 ? 5 : ((j) < 160 ? 6 : ((j) < 187 ? 4 : ((j) < 214 ? 5 : 6))))))))
 `define NEAT_K2(r) ((r) < 1 ? 3 : 5)
 `define NEAT_S2(r) 0
-// Positive membrane bound 3774; 240/240 omit the upper clamp.
+`define NEAT_LIVE 240'h77ffffeefffeffffffffedffcfbfff7fffffffff1f7fffffffef7ffff7ff
+// Positive membrane bound 3630; 240/240 omit the upper clamp.
 `define NEAT_V_HI_SAFE 240'hffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 // the filter-bank part
 `define NEAT_FB_H1 96

@@ -20,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
+from factor_rom import rom_cells
 from membrane_bound import config_lines as membrane_config_lines
 
 WIDTH = 120          # longest line of the generated Verilog
@@ -113,84 +114,6 @@ def main():
     write_rest(a, m, out, lines, nnz, H, R, G, NG, n_rows, k1, k2, s2, v_bits, hp, B, W2, w_bits)
 
 
-def or_tree(inputs, prefix, out):
-    """Cell instances that OR the active-high nets `inputs` (two or more) into the net `out` with drive-1 NOR and
-    NAND gates of up to four inputs, levels alternating; the last gate drives `out` itself."""
-    lines, nodes, true_pol, level = [], list(inputs), True, 0
-    while len(nodes) > 1:
-        k = (len(nodes) + 3) // 4                         # gates of this level, inputs spread evenly over them
-        sizes = [len(nodes) // k + (1 if i < len(nodes) % k else 0) for i in range(k)]
-        gate = "nor" if true_pol else "nand"              # NOR of true nets and NAND of inverted ones both OR
-        last = k == 1 and gate == "nand"                  # the root, with the right polarity
-        nxt, pos = [], 0
-        for i, s in enumerate(sizes):
-            net = out if last else f"{prefix}_{level}_{i}"
-            pins = ", ".join(f".{p}({n})" for p, n in zip("ABCD", nodes[pos:pos + s]))
-            decl = "" if last else f"wire {net}; "
-            lines.append(f"  {decl}sky130_fd_sc_hd__{gate}{s}_1 c{prefix}_{level}_{i} ({pins}, .Y({net}));")
-            nxt.append(net)
-            pos += s
-        nodes, true_pol, level = nxt, not true_pol, level + 1
-    if not true_pol:                                      # an inverted root: one inverter drives the output
-        lines.append(f"  sky130_fd_sc_hd__inv_1 c{prefix}_inv (.A({nodes[0]}), .Y({out}));")
-    return lines
-
-
-def rom_cells(W1, Wr, H, G, NG, n_rows, na):
-    """Share a one-hot ROM row decoder across each bank of 24 neurons."""
-    lines = ["// Shared ROM row decoders, one per bank of up to 24 neurons."]
-    groups = []
-    nonzero = 0
-    bank_width = 24
-    rows = 16 * na
-    for group in range(NG):
-        recurrent = Wr[group * G:(group + 1) * G]
-        for offset in range(0, G, bank_width):
-            start = group * G + offset
-            end = group * G + min(offset + bank_width, G)
-            bank = f"neat_rom_bank_{group}_{offset // bank_width}"
-            codes = np.concatenate((W1[:, start:end], recurrent[:, start:end]), axis=0) & 0xFF
-            nonzero += int(np.count_nonzero(codes))
-
-            for index, column in enumerate(codes.T, start):
-                lines.extend([
-                    "(* keep_hierarchy *)",
-                    f"module neat_rom_col_{index}(input wire [{rows - 1}:0] row, output wire [7:0] w);",
-                ])
-                physical, behavioral = [], []
-                for bit in range(8):
-                    nodes = [f"row[{r}]" for r in np.flatnonzero(column & (1 << bit))]
-                    output = f"w[{bit}]"
-                    expression = " | ".join(nodes) if nodes else "1'b0"
-                    assignment = f"  assign {output} = {expression};"
-                    behavioral.append(assignment)
-                    physical.extend(or_tree(nodes, f"t{bit}", output) if len(nodes) > 1 else [assignment])
-                lines.extend(["`ifdef NEAT_SYNTH", *physical, "`else", *behavioral, "`endif", "endmodule"])
-
-            lines.extend([
-                "(* keep_hierarchy *)",
-                f"module {bank}(input wire [{na - 1}:0] ra, input wire [15:0] rb,",
-                f"    output wire [{8 * (end - start) - 1}:0] w);",
-                f"  wire [{rows - 1}:0] row;",
-            ])
-            used = set(np.flatnonzero(np.any(codes != 0, axis=1)))
-            for r in range(rows):
-                selector = f"ra[{r // 16}] & rb[{r % 16}]" if r < n_rows and r in used else "1'b0"
-                lines.append(f"  assign row[{r}] = {selector};")
-            for local, index in enumerate(range(start, end)):
-                lines.append(f"  neat_rom_col_{index} col_{local}(row, w[{8 * local + 7}:{8 * local}]);")
-            lines.append("endmodule")
-
-            groups.append(f"  {bank} u_{group}_{offset // bank_width}"
-                          f"(ra[{(group + 1) * na - 1}:{group * na}], "
-                          f"rb[{16 * group + 15}:{16 * group}], w[{8 * end - 1}:{8 * start}]);")
-    lines.append(f"module neat_rom (input wire [{NG * na - 1}:0] ra, input wire [{NG * 16 - 1}:0] rb, "
-                 f"output wire [{8 * H - 1}:0] w);")
-    lines.extend(groups)
-    lines.append("endmodule")
-    return lines, nonzero
-
-
 def rom_columns(W1, Wr, H, G, NG, n_rows, na):
     """The ROM as logic for synthesis to map: one column module per neuron that forms the row lines it needs from ra
     and rb and ORs them into the bits of its weight."""
@@ -237,6 +160,11 @@ def write_rest(a, m, out, lines, nnz, H, R, G, NG, n_rows, k1, k2, s2, v_bits, h
               f"`define NEAT_H {H}", f"`define NEAT_V_BITS {v_bits}", f"`define NEAT_R {R}",
               f"`define NEAT_HP {hp}", f"`define NEAT_GROUP {G}", f"`define NEAT_WB {w_bits}", f"`define NEAT_K1(j) {as_expr(list(k1), 'j')}",
               f"`define NEAT_K2(r) {as_expr(k2, 'r')}", f"`define NEAT_S2(r) {as_expr(s2, 'r')}"]
+    active = np.any(m["W1"] != 0, axis=0) | np.any(m["Wr"] != 0, axis=0) | np.any(m["Wr"] != 0, axis=1)
+    if np.any(B[~active]):
+        raise ValueError("A disconnected neuron has a nonzero session bias")
+    live = sum(int(flag) << i for i, flag in enumerate(active))
+    config.append(f"`define NEAT_LIVE {H}'h{live:x}")
     config.extend(membrane_config_lines(m["W1"], m["Wr"], v_bits))
     (out / "neat_config.vh").write_text("\n".join(config) + "\n")
     (out / "neat_weights.vh").write_text("\n".join(lines) + "\n")

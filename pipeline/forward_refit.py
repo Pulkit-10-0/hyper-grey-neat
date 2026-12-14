@@ -38,7 +38,7 @@ def trace(block, shift, level, integral):
     return output
 
 
-def feature_windows(raster, hidden, labels, windows):
+def feature_windows(raster, hidden, labels, windows, direction_sd=None):
     n_snn = raster.shape[1]
     n_filter = hidden.shape[1]
     n_features = len(SPIKE_TAPS) * n_snn + len(FILTER_TAPS) * n_filter
@@ -53,6 +53,7 @@ def feature_windows(raster, hidden, labels, windows):
         cross = np.zeros((n_features, 2))
         features_sum = np.zeros(n_features)
         label_sum = np.zeros(2)
+        tilted = np.zeros((n_features + 3, n_features + 3)) if direction_sd is not None else None
         bins = 0
         for lo in range(start, stop, BLOCK):
             hi = min(lo + BLOCK, stop)
@@ -66,8 +67,16 @@ def feature_windows(raster, hidden, labels, windows):
             cross += features.T @ labels_block
             features_sum += features.sum(0)
             label_sum += labels_block.sum(0)
+            if tilted is not None:
+                vx, vy = (labels_block / direction_sd).T
+                ux, uy = vx * vx, vy * vy
+                emphasis = 1.0 + (ux - uy) / (0.4 + ux + uy)
+                augmented = np.column_stack((features, labels_block, np.ones(len(features))))
+                weighted = augmented * np.sqrt(emphasis[:, None])
+                tilted += weighted.T @ weighted
             bins += len(features)
-        yield bins, gram, cross, features_sum, label_sum
+        row = bins, gram, cross, features_sum, label_sum
+        yield row if tilted is None else (*row, tilted)
 
 
 def fit_windows(windows, filter_width, settings):

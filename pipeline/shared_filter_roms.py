@@ -1,6 +1,7 @@
 """Emit exact PoT filter ROMs with one row decoder per group of at most 24 columns."""
 
 import numpy as np
+from factor_rom import bank_lines
 
 
 BANK_WIDTH = 24
@@ -27,17 +28,7 @@ def fb_roms(W1, W2, name):
             bank = codes[:, start:start + BANK_WIDTH]
             width = bank.shape[1]
             module = f"{name}_shared_l{layer}_b{start // BANK_WIDTH}"
-            lines.extend(("(* keep_hierarchy *)", f"module {module} ({inputs}, output wire [{3 * width - 1}:0] w);",
-                          f"  wire [{rows - 1}:0] row;"))
-            for index in range(rows):
-                select = f"ra[{index // 16}] & rb[{index % 16}]" if bank[index].any() else "1'b0"
-                lines.append(f"  assign row[{index}] = {select};")
-            for column in range(width):
-                for bit in range(3):
-                    chosen = np.flatnonzero(bank[:, column] & (1 << bit))
-                    value = " | ".join(f"row[{row}]" for row in chosen) if len(chosen) else "1'b0"
-                    lines.append(f"  assign w[{3 * column + bit}] = {value};")
-            lines.append("endmodule")
+            lines.extend(bank_lines(module, bank, upper_bits, bits_per_code=3))
             groups.append(f"  {module} u{start // BANK_WIDTH} (.ra(ra), .rb(rb), .w(w[{3 * (start + width) - 1}:{3 * start}]));")
         lines.append(f"module {name}_rom_l{layer} ({inputs}, output wire [{3 * columns - 1}:0] w);")
         lines.extend(groups)

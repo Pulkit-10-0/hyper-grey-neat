@@ -13,8 +13,8 @@ Per 4 ms bin, in order:
  3 features f = clip((S_j + 2^(m_j - 1)) >> m_j, -128, 127),  m_j = q_j, from S_1, S_2, S_4, S_5, q = 8, 7, 7, 6
    sent     g = f where |f - g| >= DB_j, else g stays (g: the value last sent to layer 1, 0 after reset). DB_j = 2 for
             the features of the two fast stages S_1 and S_2: a change of one step is not sent, it waits until the
-            feature has moved two steps from what layer 1 holds. DB_j = 1 (every change is sent) for S_4 and S_5.
- 4 layer 1  a1 = g @ W1   (W1 in {0, +-1, +-2, +-4});  h1 = clip((a1 + 8) >> 4, 0, 127)
+            feature has moved two steps from what layer 1 holds. S_4 sends every change. S_5 waits for two steps.
+ 4 layer 1  a1 = g @ W1   (W1 in {0, +-1, +-2, +-4});  h1 = clip(2 * ((a1 + 16) >> 5), 0, 127)
  5 layer 2  a2 = h1 @ W2  (same weight set);           h2 = clip((a2 + 8) >> 4, 0, 127)
  6 read-out u_t = h2 @ V_t for the taps t = 0, 4, 7 (V: 8-bit weights of the session);
             Z3 += u_3 - (Z3 >> 4);  Z5 += u_5 - (Z5 >> 7);  y = (u_0 >> S0) + (Z3 >> S3) + (Z5 >> S5)
@@ -84,7 +84,9 @@ def replay(spikes, Win, W1, W2, stats=None):
     values of the registers and the number of values that change per bin (features: the number that is sent)."""
     x = np.asarray(spikes) > 0
     d = imm(x, Win); S = filters(d); f, fc = features(S); f = sent(f)
-    h1, a1 = layer(f, W1); h2, a2 = layer(h1, W2)
+    a1 = imm(f, W1)
+    h1 = np.clip(((a1 + 16) >> 5) * 2, 0, 127)
+    h2, a2 = layer(h1, W2)
     if stats is not None:
         ch = lambda v: float((v[1:] != v[:-1]).sum(1).mean()) if len(v) > 1 else 0.0
         stats.update(drive=int(np.abs(d).max()), filt=int(np.abs(S).max()), f_clips=fc, a1=int(np.abs(a1).max()), a2=int(np.abs(a2).max()),
