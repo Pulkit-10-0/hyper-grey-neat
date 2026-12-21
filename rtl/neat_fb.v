@@ -471,7 +471,17 @@ module neat_fb #(
   wire c_in_clk, a_in_clk;
   `NEAT_FB_ICG(u_icg_cin, core_clk, reset | ev_take, c_in_clk)
   always @(posedge c_in_clk) ch_q <= reset ? 7'd127 : ev_ch;
-  wire [P*WB-1:0] w_in = row_q[ch_q];
+  wire [P*WB-1:0] w_selected = row_q[ch_q];
+  wire [P*WB-1:0] w_in;
+  // Bank B's configuration registers launch into a later inference clock tree.
+  // Put the hold delay after row selection so the rows share the same cells.
+  generate if (BANK_B) begin : g_input_hold
+    for (genvar bit_index = 0; bit_index < P*WB; bit_index = bit_index + 1) begin : g_bit
+      neat_hold u_delay (.a(w_selected[bit_index]), .y(w_in[bit_index]));
+    end
+  end else begin : g_input_wire
+    assign w_in = w_selected;
+  end endgenerate
   reg [1:0] slot;
   wire filt = (st == F_FILT);
   wire last_slot = filt & (&slot);
@@ -664,9 +674,18 @@ module neat_fb #(
   `NEAT_FB_ICG(u_icg_p3, core_clk, reset | (run3 & any), p_clk3)
   reg signed [HB:0] pd;                               // the change of the selected h2
   reg [47:0] pw;                                      // its six read-out weights
+  wire [47:0] selected_weight;
+  // Delay only the selected word on the path into the product clock domain.
+  generate if (BANK_B) begin : g_readout_hold
+    for (genvar bit_index = 0; bit_index < 48; bit_index = bit_index + 1) begin : g_bit
+      neat_hold u_delay (.a(s3w[bit_index]), .y(selected_weight[bit_index]));
+    end
+  end else begin : g_readout_wire
+    assign selected_weight = s3w;
+  end endgenerate
   always @(posedge p_clk3) begin
     pd <= reset ? 0 : $signed({1'b0, s3h}) - $signed({1'b0, s3o});
-    pw <= reset ? 0 : s3w;
+    pw <= reset ? 0 : selected_weight;
   end
   `NEAT_FB_ICG(u_icg_u, core_clk, reset | rq3, u_clk)
   genvar gt;

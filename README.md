@@ -1,4 +1,4 @@
-# Hyper Grey · Three-bank directional readout
+# HYPER GREYY
 
 This decoder estimates horizontal and vertical finger velocity every 4 ms from the events on 96 electrodes. The same circuit serves all three recordings. Each session loads its input projections, spiking biases, output weights and mixing shifts through the configuration port. The per-axis affine constants are in `submission.json`.
 
@@ -40,13 +40,13 @@ The synthesis branch uses full-adder cells in the 16-bit accumulator. The behavi
 
 Hyper Grey also uses full adders in the membrane update where the generated upper bound permits a single clamp. Each filter lane computes the signed sum of state, input and negative decay with a carry-save stage followed by carry propagation. This changes the synthesis implementation while retaining every state width, shift and clock schedule.
 
+## Hold timing repair
+
+The second filter bank adds six SKY130 delay cells per bit after the projection-weight selector and the readout-weight selector. These are the paths from the bank's configuration registers into the inference logic highlighted in [NEAT's evaluation of Three-bank directional readout](https://github.com/neat-symposium/neat-open-hardware-challenge/blob/main/submissions/hypergrey_3/EVALUATION.md). The cells delay newly selected weights so receiving registers have time to capture the previous value. The arithmetic, trained coefficients, interface and cycle schedule are unchanged.
+
 ## Local checks
 
-The compact control scored 0.776742 on the three public test recordings. This version reached 0.777310 after fitting normalization, weights and output calibration on training and validation data. Multiple fixed recipes were compared using the public scores. The final schedule reflects those comparisons. The test recordings supply no inputs or labels to the training pipeline.
-
-All 292,305 test bins and 15,000 empty bins matched in the local fixed-point, behavioral and synthesis simulations. No bin missed the functional deadline. A masked offline rebuild from earlier hidden checkpoints reproduced the refinement, output fit and generated configuration. A full cold run on a different CPU could produce different weights.
-
-Local SKY130 synthesis used 193,207 cells. The controller and filter update counts were unchanged over 5,000 test bins per session. Final layout, routed timing, routed output agreement and mean power have yet to be verified.
+The patched circuit reproduced the previous official score of 0.774788 mean R² using NEAT's regenerated coefficients. The RTL and synthesis simulations matched on all 292,305 test bins and 15,000 empty bins across the three sessions, with zero missed deadlines. The layout and routed power checks are pending.
 
 ## Reproduction
 
