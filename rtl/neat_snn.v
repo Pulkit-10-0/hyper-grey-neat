@@ -1,3 +1,5 @@
+// Modified from doublemlabs' release (Apache-2.0): the read-out weights are multiples of a power of two, and their low bits have no flip-flops.
+// Modified by Hyper Grey from MASIHA's Apache-2.0 release for per-neuron bounds under the unique event protocol.
 `timescale 1ns/1ps
 `include "neat_config.vh"       // generated: NEAT_H, NEAT_V_BITS, NEAT_R, NEAT_HP, NEAT_GROUP;
                                 //            NEAT_WB, NEAT_K1(j), NEAT_K2(r), NEAT_S2(r)
@@ -53,6 +55,9 @@
 `else
   `define NEAT_ICG(name, c, e, g) neat_clkgate name (.clk(c), .en(e), .gclk(g));
 `endif
+`endif
+`ifndef NEAT_SNN_LZ
+`define NEAT_SNN_LZ 0
 `endif
 module neat_snn #(
   parameter integer H      = `NEAT_H,       // hidden neurons (a multiple of 16)
@@ -174,13 +179,16 @@ module neat_snn #(
   // change only when the group gets a new row, so its ROM output changes once per row and stays put otherwise.
   localparam integer NL = 96 + G;                                  // local rows of a group
   localparam integer NA = (NL + 15) / 16;
-  reg  [NA-1:0] ra_ev;
-  reg  [15:0]   rb_ev;
-  integer ia, ib;
-  always @* begin                                                  // an event on channel c selects row c
-    for (ia = 0; ia < NA; ia = ia + 1) ra_ev[ia] = ({1'b0, ev_ch[6:4]} == ia);
-    for (ib = 0; ib < 16; ib = ib + 1) rb_ev[ib] = (ev_ch[3:0] == ib);
-  end
+  wire [NA-1:0] ra_ev;
+  wire [15:0]   rb_ev;
+  genvar ia, ib;
+  // Decode the port continuously, including when the first event keeps ev_ch at its initial value of zero.
+  generate for (ia = 0; ia < NA; ia = ia + 1) begin : g_event_high
+    assign ra_ev[ia] = ({1'b0, ev_ch[6:4]} == ia);
+  end endgenerate
+  generate for (ib = 0; ib < 16; ib = ib + 1) begin : g_event_low
+    assign rb_ev[ib] = (ev_ch[3:0] == ib);
+  end endgenerate
   wire [NG*NA-1:0] ra_all;
   wire [NG*16-1:0] rb_all;
   genvar gc;
@@ -211,6 +219,21 @@ module neat_snn #(
   // ------------------------------------------------------------------ the neurons
   wire [8*H-1:0] w_rom;
   neat_rom u_rom (.ra(ra_all), .rb(rb_all), .w(w_rom));
+  // A disconnected neuron has no drive, bias or outgoing recurrence in any image.
+  localparam [H-1:0] ACTIVE_NEURONS = `NEAT_LIVE;
+  // Group-level clock isolation follows SendaiSpikes' published approach.
+  // A selected weight, bias, leak or reset still qualifies the original local gates.
+  // The frozen row ROM emits weights divisible by eight. Bias and leak are unchanged.
+  localparam integer ZERO_ROW_BITS = (UNIQUE_BIN_EVENTS && H == `NEAT_H && V_BITS == `NEAT_V_BITS) ? 3 : 0;
+  wire [NG-1:0] neuron_clock, low_clock;
+  wire [H-1:0] row_low_clear;
+  for (genvar group_id = 0; group_id < NG; group_id = group_id + 1) begin : g_membrane_clock
+    `NEAT_ICG(u_group, core_clk, reset | leak | bias_q | rq[group_id], neuron_clock[group_id])
+    if (ZERO_ROW_BITS > 0) begin : g_low
+      wire row_clear = rq[group_id] & (|row_low_clear[group_id * G +: G]);
+      `NEAT_ICG(u_low, core_clk, reset | leak | bias_q | row_clear, low_clock[group_id])
+    end
+  end
   wire [H-1:0]  fire;
   genvar gg, gj, gb;
   generate
@@ -218,6 +241,8 @@ module neat_snn #(
       reg  [V_BITS-1:0] v;
       wire [V_BITS-1:0] d;                                        // the next membrane (rtl/neat_neuron.v)
       wire [V_BITS-1:0] vd;                                       // the membrane as the neuron's logic sees it
+      wire n_clk;
+      if (ACTIVE_NEURONS[gj]) begin : live
       // Hold: at the fast corner the flow's repair wants every flip-flop-to-flip-flop path at least 0.3 ns longer than
       // the clock uncertainty of 0.25 ns. A membrane's loop through its own neuron is shorter, and the repair would put
       // delay cells inside the neuron's logic, where they switch with every glitch of an update. One delay cell per
@@ -237,12 +262,29 @@ module neat_snn #(
       wire n_rnz = |w_rom[8*gj +: 8];
       wire n_vnz = |vd[V_BITS-1:`NEAT_K1(gj)];
       wire n_en  = reset | (leak & n_vnz) | (bias_q & n_bnz) | (rq[gj / G] & n_rnz);
+      wire negative_clamp;
       neat_nrn #(.K1(`NEAT_K1(gj)), .V_BITS(V_BITS), .TH_LOG(TH_LOG),
                  .OMIT_POS_CLAMP(POS_CLAMP_SAFE[gj])) u_n (.v(vd), .wr(w_rom[8*gj +: 8]),
-        .wb(cfg_b[8*gj +: 8]), .bias_q(bias_q & n_bnz), .leak(leak & n_vnz), .reset(reset), .d(d), .fire(fire[gj]));
-      wire n_clk;
-      `NEAT_ICG(u_icg_n, core_clk, n_en, n_clk)
-      always @(posedge n_clk) v <= d;
+        .wb(cfg_b[8*gj +: 8]), .bias_q(bias_q & n_bnz), .leak(leak & n_vnz), .reset(reset), .d(d), .fire(fire[gj]), .negative_clamp(negative_clamp));
+      `NEAT_ICG(u_icg_n, neuron_clock[gj / G], n_en, n_clk)
+      if (ZERO_ROW_BITS > 0 && POS_CLAMP_SAFE[gj]) begin : g_low_word
+        // The negative saturation value also clears the lower bits.
+        assign row_low_clear[gj] = negative_clamp && (|vd[ZERO_ROW_BITS-1:0]);
+        // On a skipped zero bias or leak update the row operand leaves these bits unchanged.
+
+        always @(posedge low_clock[gj / G]) v[ZERO_ROW_BITS-1:0] <= d[ZERO_ROW_BITS-1:0];
+        always @(posedge n_clk) v[V_BITS-1:ZERO_ROW_BITS] <= d[V_BITS-1:ZERO_ROW_BITS];
+      end else begin : g_whole_word
+        assign row_low_clear[gj] = 1'b0;
+        always @(posedge n_clk) v <= d;
+      end
+      end else begin : removed
+        assign n_clk = 1'b0;
+        assign d = {V_BITS{1'b0}};
+        assign vd = {V_BITS{1'b0}};
+        assign fire[gj] = 1'b0;
+        assign row_low_clear[gj] = 1'b0;
+      end
     end
   endgenerate
 
@@ -271,12 +313,14 @@ module neat_snn #(
     wire [16*H-1:0] cx = cfg[8*H + 16*H*(2*gr)     +: 16*H];
     wire [16*H-1:0] cy = cfg[8*H + 16*H*(2*gr + 1) +: 16*H];
     reg  [WB-1:0] wx, wy;
+    localparam [WB-1:0] LZM = {WB{1'b1}} << `NEAT_SNN_LZ;
     integer k;
     always @* begin
+      // the generated weights are multiples of 2^`NEAT_SNN_LZ: their low bits are not read, so no flip-flop is kept for them
       wx = {WB{1'b0}}; wy = {WB{1'b0}};
       for (k = 0; k < H; k = k + 1) begin
-        wx = wx | (cx[16*k +: WB] & {WB{grant[k]}});
-        wy = wy | (cy[16*k +: WB] & {WB{grant[k]}});
+        wx = wx | (cx[16*k +: WB] & LZM & {WB{grant[k]}});
+        wy = wy | (cy[16*k +: WB] & LZM & {WB{grant[k]}});
       end
     end
     reg  signed [OB-1:0] ox, oy;
