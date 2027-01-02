@@ -52,12 +52,16 @@
     .busy(busy_e), .done(done), .yx(yx), .yy(yy), .hold(E_hd), .holdb(E_hb), .ul(E_ul), .uh(E_uh), .l(E_l), .ta(E_ta), .tb(E_tb), .sa(E_sa), .sb(E_sb), .k_b(E_kb), .k_sw(E_sw), .k_sr(E_sr));
   E_treea u_ta (.g(E_hd), .d(E_ta), .l(E_a), .s(E_sa));
   E_treeb u_tb (.g(E_hb), .d(E_tb), .l(E_b), .s(E_sb));
-  E_g0 u_g0 (.ul(E_ul), .uh(E_uh), .l(E_l), .a(E_a[119:0]), .b(E_b[47:0]));
-  E_g1 u_g1 (.ul(E_ul), .uh(E_uh), .l(E_l), .a(E_a[239:120]), .b(E_b[95:48]));
-  E_g2 u_g2 (.ul(E_ul), .uh(E_uh), .l(E_l), .a(E_a[359:240]), .b(E_b[143:96]));
-  E_g3 u_g3 (.ul(E_ul), .uh(E_uh), .l(E_l), .a(E_a[479:360]), .b(E_b[191:144]));
-  E_g4 u_g4 (.ul(E_ul), .uh(E_uh), .l(E_l), .a(E_a[599:480]), .b(E_b[239:192]));
-  E_g5 u_g5 (.ul(E_ul), .uh(E_uh), .l(E_l), .a(E_a[719:600]), .b(E_b[287:240]));
-  E_g6 u_g6 (.ul(E_ul), .uh(E_uh), .l(E_l), .a(E_a[839:720]), .b(E_b[335:288]));
-  E_g7 u_g7 (.ul(E_ul), .uh(E_uh), .l(E_l), .a(E_a[959:840]), .b(E_b[383:336]));
+  wire [159:0] nz_a;
+  wire [95:0] nz_b;
+  genvar gate_index;
+  generate
+    for (gate_index=0; gate_index<160; gate_index=gate_index+1) begin : gate_a
+      assign nz_a[gate_index] = |E_ta[5*gate_index +: 4];
+    end
+    for (gate_index=0; gate_index<96; gate_index=gate_index+1) begin : gate_b
+      assign nz_b[gate_index] = |E_tb[4*gate_index +: 3];
+    end
+  endgenerate
+  E_g0 u_g0 (.ul(E_ul), .uh(E_uh), .l(E_l), .a_nz(nz_a[159:0]), .b_nz(nz_b[95:0]), .a(E_a[959:0]), .b(E_b[383:0]));
   E_gk u_gk (.ul(E_ul), .uh(E_uh), .l(E_l), .k({E_sr, E_sw, E_kb}));

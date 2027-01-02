@@ -1,4 +1,4 @@
-# Hyper Grey • Event-paced motion hold with causal trend correction
+# Hyper Grey • Zero-suppressed motion hold
 
 **Team** — Pulkit Kapur, Prakhar Chandra and Harshada Nayyar
 
@@ -13,6 +13,17 @@ The starting point is [salman_rks at c7ab512](https://github.com/MMSalman26/salm
 3. **Correct the held value.** Holding a stale prediction through a change of direction can hurt accuracy. A short causal filter tracks the recent raw output. At an actual neural update we latch the difference between the new value and this filtered estimate. We use that difference to adjust the prediction over the short gap between updates. A second slow filter attenuates output bias. The arithmetic runs at the end of a bin, isolated from the serial engine's intermediate sums.
 
 The only interval used by the correction is the saturating distance to the latest actual neural refresh, from zero through seven bins. It resets on each refresh. It does not control the compute schedule. There is no absolute time input or measurement-window detector. The same equations apply on every bin.
+
+## Changes since the previous Hyper Grey release
+
+This revision keeps the same training, loaded weights, arithmetic precision, refresh schedule and output latency as [Hyper Grey's earlier release](https://github.com/Pulkit-10-0/hyper-grey-neat/tree/fa8b4df5e7f17079b62d8f3c43c0d7bea824c54e).
+
+* For each weight bit, the generator groups up to four matching rows. Each group tests its operand magnitude before driving the rest of the selection tree. An input of zero keeps the entire column quiet even when the address advances. The local copies of each enable drive at most ten such groups each.
+* Each nonzero weight is a signed power of two. The sign of the input selects which weight bit goes to the positive or negative sum before the magnitude is shifted. Only one side can select a nonzero product. The sum trees keep the same widths and the same addition order.
+* One row decoder selects weights for both arithmetic trees. Each reduction group covers four input lanes. The older implementation used eight copies of the decoder and two lanes per group.
+* The final X and Y adders receive the partial sums only when the engine has finished. Earlier changes to the partial sums stay inside the engine.
+
+The shared decoder may need longer wires and additional buffers after placement. Routed power, setup timing and hold timing remain unverified.
 
 ## Integer implementation
 

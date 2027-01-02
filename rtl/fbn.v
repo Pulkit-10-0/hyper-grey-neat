@@ -1,4 +1,4 @@
-// Neural decoder, written from scratch: a filter bank (fbf) and one engine (fb_eng) that computes all layers behind it, one unit after the other.
+// Adapted by Hyper Grey from salman_rks c7ab512. Includes sign steering, operand isolation and final-output gating.
 `default_nettype none
 // The front: K read-in columns with one or two filter states each; K / NG columns share a filter.
 //   event   x[j] += P[ch][j] for every column j, P = fixed part + loaded part                1 cycle per event
@@ -187,7 +187,7 @@ endmodule
 //       P = (v w m >> (s + k)) + b with m 2^-k = 1 / t, R = q r >> s'
 //       r, z = sigmoid(P + R) and c = tanh(P + r R) from tables;  h = c + z (h - c), clipped;  the output is the sum of (2 v + q) times the loaded read-outs
 //   With PP = 2 there are two recurrent parts behind the same x: the engine computes XP and GP of one after the other, and adds both to the output.
-//   Every shift rounds to the nearest number. The weight lines are on for the first half of a cycle only; everything behind the trees works at the
+//   Every shift rounds to the nearest number. The combinational weight paths settle before the sums are sampled at the
 //   falling edge, and registers in the middle of the cycle stop glitches. The units are counted in Gray code: one line of the decoders changes per cycle
 module fb_eng #(
   parameter integer NX = 120, H1 = 128, H2 = 64, H = 96, MP = 1, PP = 1, SH = 0, AV = 13, AU = 12, BI = 12, BW = 6, YB = 20, PW = 11,
@@ -252,9 +252,9 @@ module fb_eng #(
   wire one = m1 | m2 | xp;                          // layers with one cycle per unit
   wire ck_i1, ck_iw;
   wire cn = ~clk;                                   // everything behind the trees works at the falling edge, when the pulse ends
-  // the pulse for the trees, high in the second half of every cycle that reads tables: two registers that differ from one edge to the next. A gated clock would do the
-  // same, but the flow follows a clock through the gates behind it and gives every product line a clock tree of its own
-  // tree B has a pulse of its own, only for the gates
+  // The behavioral adder trees sample operands at the start of the second half cycle.
+  // The mapped trees settle between falling edges. Operand isolation is in the table.
+  // The second tree is sampled only during recurrent gate evaluation.
   reg t1, t2, t3, t4;
   assign hold = t1 ^ t2, holdb = t3 ^ t4;
   always @(posedge clk or negedge rstn) if (!rstn) begin t1 <= 0; t3 <= 0; end else begin t1 <= t1 ^ (one | gp); t3 <= t3 ^ gp; end
@@ -426,7 +426,11 @@ module fb_eng #(
   wire signed [YB-1:0] nxs = bx + px, nys = by + py;
   always @(posedge ck_ym or negedge rstn) if (!rstn) begin mx <= 0; my <= 0; end else begin mx <= nxs; my <= nys; end
   always @(posedge ck_yr or negedge rstn) if (!rstn) begin rx <= 0; ry <= 0; end else begin rx <= nxs; ry <= nys; end
-  assign yx = mx + rx, yy = my + ry;
+  // Hyper Grey: only the final readout is sampled. Keep the output and
+  // downstream leak adder still while partial sums are being accumulated.
+  wire [YB-1:0] observe = {YB{dn}};
+  assign yx = (mx & observe) + (rx & observe);
+  assign yy = (my & observe) + (ry & observe);
 endmodule
 // a layer's output: (sum + constant) / 2^sw to the nearest number, clipped to 0 .. 15, or to 0 .. 31 with big
 module fb_s2v #(parameter integer AV = 13, BW = 12) (input wire signed [AV-1:0] iv, input wire signed [BW-1:0] kb, input wire [2:0] sw, input wire big, output wire [4:0] vn);
@@ -496,47 +500,34 @@ module fb_regw #(parameter integer W = 5, RS = 1, parameter [W-1:0] RV = 0) (inp
   endgenerate
 endmodule
 // one input of a tree: d (a sign and a size) times its weight, which is one of six lines or zero. The size of the product goes to p if the product is positive
-// and to n if it is negative (NI: n inverted). Small products of both signs switch few bits that way: in two's complement a small negative number is nearly all ones.
-// The lines count only while g is high, the second half of the tables' cycle, and are zero before and after: a weight or a value (Z) that is zero switches nothing
-module fb_mul #(parameter integer W = 5, Z = 0, M = 3, NI = 0) (input wire g, input wire [W-1:0] d, input wire [2*M-1:0] l, output wire [W+M-3:0] p, output wire [W+M-3:0] n);
+// and to n if it is negative. Small products of both signs switch few bits that way: in two's complement a small negative number is nearly all ones.
+// A zero magnitude suppresses every weight bit. Both mapped trees stay combinational through the active cycle.
+module fb_mul #(parameter integer W = 5, M = 3) (input wire [W-1:0] d, input wire [2*M-1:0] l, output wire [W+M-3:0] p, output wire [W+M-3:0] n);
   localparam integer B = W + M - 2;                 // lines l: +1, -1, +2, -2 and with M = 3 also +4, -4
-  wire o, s;
-  wire [M-1:0] m;                                   // the sizes 1, 2, 4
-`ifdef NEAT_SYNTH
-  esd_and1 u (.a(g | M == 3), .b((|l) & (Z == 0 | (|d[W-2:0]))), .y(o));      // the big tree needs no pulse: its products are mostly zero anyway
-`else
-  esd_and1 u (.a(g), .b((|l) & (Z == 0 | (|d[W-2:0]))), .y(o));
-`endif
+  // Select the polarity once for each sparse weight bit. Since each
+  // shift has a positive and a negative code, only one side is active.
+  wire [M-1:0] pos, neg;
   genvar i;
-  generate for (i = 0; i < M; i = i + 1) begin : g_m esd_win2 w (.c(g), .g(o), .a(l[2*i]), .b(l[2*i+1]), .q(m[i])); end endgenerate
-  esd_keep h (.c(g), .d(l[1] | l[3] | l[2*M-1] ? ~d[W-1] : d[W-1]), .q(s));       // the sign of the product
-  wire [B+M-2:0] t = {{(M-1){1'b0}}, d[W-2:0], {(M-1){1'b0}}};
-  wire [B-1:0] z;
-  generate if (M == 3) begin : g_z assign z = ~((t[M-1 +: B] & {B{m[0]}}) | (t[M-2 +: B] & {B{m[1]}}) | (t[0 +: B] & {B{m[2]}})); end
-  else begin : g_z assign z = ~((t[M-1 +: B] & {B{m[0]}}) | (t[M-2 +: B] & {B{m[1]}})); end endgenerate
-  assign p = ~(z | {B{s}});
-  assign n = NI ? z | {B{~s}} : ~(z | {B{~s}});
-endmodule
-// one of two lines is on, only while g is high; both are steady then. g is c, or stays low when the weight or the value is zero. The registers behind it take their values when g falls; the simulator keeps
-// the line until the next pulse, so that they cannot see it fall too early (the cells have delays, the simulator has none)
-module esd_win2 (input wire c, input wire g, input wire a, input wire b, output wire q);
+  generate for (i=0; i<M; i=i+1) begin : polarity
 `ifdef NEAT_SYNTH
-  sky130_fd_sc_hd__o21a_1 u (.A1(a), .A2(b), .B1(g), .X(q));
+    sky130_fd_sc_hd__a22o_1 psel (.A1(d[W-1]), .A2(l[2*i+1]), .B1(~d[W-1]), .B2(l[2*i]), .X(pos[i]));
+    sky130_fd_sc_hd__a22o_1 nsel (.A1(d[W-1]), .A2(l[2*i]), .B1(~d[W-1]), .B2(l[2*i+1]), .X(neg[i]));
 `else
-  reg r;
-  always @(posedge c) r <= a | b;
-  assign q = r;
+    assign pos[i] = d[W-1] ? l[2*i+1] : l[2*i];
+    assign neg[i] = d[W-1] ? l[2*i] : l[2*i+1];
 `endif
-endmodule
-// a line that changes only while g is low: a plain wire in the cells, a memory in the simulator (see esd_win2)
-module esd_keep (input wire c, input wire d, output wire q);
-`ifdef NEAT_SYNTH
-  assign q = d;
-`else
-  reg r;
-  always @(posedge c) r <= d;
-  assign q = r;
-`endif
+  end endgenerate
+  wire [B-1:0] mag = {{(M-1){1'b0}}, d[W-2:0]};
+  wire [B-1:0] plus, minus;
+  generate if (M==3) begin : triple
+    assign plus = (mag & {B{pos[0]}}) | ((mag << 1) & {B{pos[1]}}) | ((mag << 2) & {B{pos[2]}});
+    assign minus = (mag & {B{neg[0]}}) | ((mag << 1) & {B{neg[1]}}) | ((mag << 2) & {B{neg[2]}});
+  end else begin : pair
+    assign plus = (mag & {B{pos[0]}}) | ((mag << 1) & {B{pos[1]}});
+    assign minus = (mag & {B{neg[0]}}) | ((mag << 1) & {B{neg[1]}});
+  end endgenerate
+  assign p = plus;
+  assign n = minus;
 endmodule
 // pulse g only while b is high; b changes while g is low
 module esd_and1 (input wire a, input wire b, output wire y);
@@ -586,7 +577,7 @@ module fb_fang #(parameter integer W = 32) (input wire e, input wire [W-1:0] a, 
   assign x = a & {W{e}};
 `endif
 endmodule
-// the same with inverters, for the rows of the or tables: these are made of nand gates first, which drive their wires three times better than nor gates
+// inverting buffers for active-low row selection in the weight and projection tables
 module fb_fani #(parameter integer W = 32) (input wire [W-1:0] a, output wire [W-1:0] x);
 `ifdef NEAT_SYNTH
   genvar i;

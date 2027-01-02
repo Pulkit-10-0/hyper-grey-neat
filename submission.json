@@ -5,7 +5,7 @@
   "Prakhar Chandra",
   "Harshada Nayyar"
  ],
- "design": "Event-paced motion hold with causal trend correction",
+ "design": "Zero-suppressed motion hold",
  "category": "hardwired hidden weights, loaded read-in and read-out in flip-flops",
  "rtl": [
   "rtl/neat_decoder.v",
@@ -55,5 +55,5 @@
   "train": "bash pipeline/run_pipeline.sh train {data_dir}",
   "generate": "bash pipeline/run_pipeline.sh generate {session}"
  },
- "notes": "Adapted from salman_rks c7ab512. Maintains the recurrent schedule, suppresses quiet main-only updates and compensates for motion between refreshes."
+ "notes": "Adapted from salman_rks c7ab512 and Hyper Grey fa8b4df. The weight tables suppress zero inputs early and select product polarity before shifting. The training and refresh schedule are unchanged."
 }

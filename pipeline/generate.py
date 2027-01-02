@@ -1,7 +1,7 @@
 """Writes rtl/gen/<session>/ and the output constants of submission.json from the trained networks: python generate.py <session>.
 neat_config.vh, neat_weights.vh and neat_rows.vh (everything the three sessions share) are the same for every session; neat_weights.hex holds
 what the session loads: its read-in weights, its read-outs and its settings.
-Hyper Grey extends word 4096 with the four-bit quiet-motion threshold."""
+Hyper Grey adds a quiet-motion threshold, shared row decoding and first-stage masks for zero operands."""
 
 import sys
 import os
@@ -12,7 +12,7 @@ import common as C
 BASE = os.path.dirname(os.path.abspath(__file__)) + "/.."
 MARGIN = 1.15  # head room of every word beyond the largest value seen
 LOADS = 10  # loads of a line before it gets one more buffer
-GL, GR = 2, 8  # inputs per table module, parts of the tables
+GL, GR = 4, 1  # Four lanes per reduction group. Both tables share one bank of row selects.
 
 
 def bits(lo, hi, margin=MARGIN):
@@ -59,6 +59,42 @@ def matrix(q, src, out, M, G, whole=False):
     return o
 
 
+def masked_columns(name, matrix, width, port):
+    """Qualify small groups of four row hits before reducing each weight column.
+    The select is shared over the layer, while the address changes every unit."""
+    rows, n = matrix.shape
+    text = [f"(* keep_hierarchy *) module {name} (input wire [{rows-1}:0] r{port}, output wire [{n-1}:0] q);"]
+    # Each row and the mask are both active low at the first reduction.
+    # A41OI asserts a hit only for an active row and a nonzero operand.
+    # Split the static lane qualification into groups of at most ten loads.
+    uses = ((np.count_nonzero(matrix, axis=0)+3)//4).reshape(-1, width).sum(1)
+    for lane, count in enumerate(uses):
+        for branch in range((count+LOADS-1)//LOADS):
+            text.append(f"  wire off{lane}_{branch}; sky130_fd_sc_hd__inv_2 i{lane}_{branch} (.A(nz[{lane}]), .Y(off{lane}_{branch}));")
+    slots = [0] * len(uses)
+    for j in range(n):
+        lane = j // width
+        hits = list(map(int, np.flatnonzero(matrix[:, j])))
+        if not hits:
+            text.append(f"  assign q[{j}] = 1'b0;")
+            continue
+        groups = (len(hits)+3)//4
+        text.append(f"  wire [{groups-1}:0] hit{j};")
+        for k in range(groups):
+            lines = [f"r[{u}]" for u in hits[k*4:k*4+4]]
+            off = f"off{lane}_{slots[lane]//LOADS}"
+            slots[lane] += 1
+            dest = f"hit{j}[{k}]"
+            if len(lines)==1:
+                text.append(f"  assign {dest} = ~({off} | {lines[0]});")
+            else:
+                pins = ", ".join(f".A{i+1}({x})" for i,x in enumerate(lines))
+                text.append(f"  sky130_fd_sc_hd__a{len(lines)}1oi_1 u{j}_{k} ({pins}, .B1({off}), .Y({dest}));")
+        text.append(f"  assign q[{j}] = |hit{j};")
+    text.append("endmodule")
+    return "`ifdef NEAT_SYNTH\n" + "\n".join(text) + "\n`endif\n"
+
+
 def tables(q, M, G, h):
     """or tables like matrix(), for a region: every row of M has a line in r. G outputs per module. h: name of the output; returns the text of the instances and
     the loads of every row line per module"""
@@ -66,17 +102,26 @@ def tables(q, M, G, h):
     o = ""
     T = []
     load = []
+    # Hyper Grey: a zero operand makes its entire weight group irrelevant.
+    # Mask small groups of rows. Bias and scale tables stay literal.
+    width = {"a": 6, "b": 4}.get(h)
     for g in range(0, M.shape[1], G):
         m = M[:, g : g + G]
         U = m.shape[1]
         n = f"{q}_{g // G}"
-        o += f"  wire [{U - 1}:0] {n}o; {n} u_{n} (.r({n}r), .q({n}o));\n"
+        gate = f", .nz({h}_nz[{g // width} +: {U // width}])" if width else ""
+        port = f", input wire [{U // width-1}:0] nz" if width else ""
+        o += f"  wire [{U - 1}:0] {n}o; {n} u_{n} (.r({n}r){gate}, .q({n}o));\n"
         T.append(f"{n}o")
         load.append((n, (m != 0).sum(1)))
+        if width:
+            ORS.append(masked_columns(n, m, width, port))
+            continue
         ORS.append(
-            f"(* keep_hierarchy *) module {n} (input wire [{R - 1}:0] r, output wire [{U - 1}:0] q);\n{ROWS % (R - 1, R - 1)}  assign q = {{"
+            f"(* keep_hierarchy *) module {n} (input wire [{R - 1}:0] r{port}, output wire [{U - 1}:0] q);\n{ROWS % (R - 1, R - 1)}  assign q = {{"
             + ",\n    ".join(
-                f"|(p & {R}'h{sum(1 << int(i) for i in np.flatnonzero(m[:, x])):x})" if m[:, x].any() else "1'b0" for x in range(U)[::-1]
+                f"|(p & {R}'h{sum(1 << int(i) for i in np.flatnonzero(m[:, x])):x})"
+                if m[:, x].any() else "1'b0" for x in range(U)[::-1]
             )
             + "};\nendmodule\n"
         )
@@ -122,13 +167,15 @@ def region(n, tabs, H):
         if c[i] == 0:
             continue
         x = f".a(ul{own[i // 16]}[{i % 16}]), .b(k{i // 16}_{i % 16 // 8})"
+        simple = f"fb_row #(.B({int(w[i] > 5)}))"
         row += f"  wire [{c[i] - 1}:0] v{i}; " + (
-            f"fb_row #(.B({int(w[i] > 5)})) w{i} ({x}, .x(v{i}));\n"
+            f"{simple} w{i} ({x}, .x(v{i}));\n"
             if c[i] == 1
             else f"wire r{i}; esd_and w{i} ({x}, .x(r{i})); fb_fani #(.W({c[i]})) f{i} (.a({{{c[i]}{{r{i}}}}}), .x(v{i}));\n"
         )
+    unused = "1'b1"
     row += "".join(
-        f"  wire [{R - 1}:0] {m}r; assign {m}r = {{{', '.join(f'v{i}[{b}]' if c[i] else chr(49) + chr(39) + 'b1' for i, b in a[::-1])}}};\n"
+        f"  wire [{R - 1}:0] {m}r; assign {m}r = {{{', '.join(f'v{i}[{b}]' if c[i] else unused for i, b in a[::-1])}}};\n"
         for (m, _), a in zip(load, at)
     )
     ALL = np.concatenate([M for _, M, _ in tabs if M.shape[1]], 1) != 0
@@ -145,13 +192,20 @@ def region(n, tabs, H):
     )
     sim += f"  reg [{W - 1}:0] q;\n  always @* q = (|l & |uh & |ul) ? rom[{{{enc('l', L)}, {enc('uh', B)}, {enc('ul', 16)}}}] : {W}'d0;\n"
     at0 = 0
+    nz_ports = ""
     for h, M, _ in tabs:
         if M.shape[1]:
-            sim += f"  assign {h} = q[{at0} +: {M.shape[1]}];\n"
+            width = {"a":6, "b":4}.get(h)
+            mask = ""
+            if width:
+                size = M.shape[1] // width
+                nz_ports += f"input wire [{size-1}:0] {h}_nz, "
+                mask = " & {" + ", ".join(f"{{{width}{{{h}_nz[{i}]}}}}" for i in reversed(range(size))) + "}"
+            sim += f"  assign {h} = q[{at0} +: {M.shape[1]}]{mask};\n"
             at0 += M.shape[1]
     ORS.append(
         f"module {n} (input wire [15:0] ul, input wire [{B - 1}:0] uh, input wire [{L - 1}:0] l, "
-        + ", ".join(f"output wire [{M.shape[1] - 1}:0] {h}" for h, M, _ in tabs)
+        + nz_ports + ", ".join(f"output wire [{M.shape[1] - 1}:0] {h}" for h, M, _ in tabs)
         + ");\n`ifdef NEAT_SYNTH\n"
         + row
         + o
@@ -228,9 +282,8 @@ def tree(n, N, W, R, M=3):
         f"module {n} (input wire g, input wire [{N * W - 1}:0] d, "
         + f"input wire [{2 * M * N - 1}:0] l, output wire [{2 * R - 1}:0] s);\n`ifndef NEAT_SYNTH\n  // the simulator adds up the products once per pulse; they stay until the next one\n  integer i; reg signed [{R - 1}:0] t; reg [{2 * M - 1}:0] w; reg [{W - 1}:0] x;\n"
         f"  always @(posedge g) begin\n    t = 0;\n    for (i = 0; i < {N}; i = i + 1) begin\n      w = l[{2 * M} * i +: {2 * M}];\n      if (|w) begin x = d[{W} * i +: {W}]; if ({' | '.join(f'w[{2 * m + 1}]' for m in range(M))} ? ~x[{W - 1}] : x[{W - 1}]) t = t - (x[{W - 2}:0] << {{{'|w[5:4], |w[3:2]' if M == 3 else '1' + chr(39) + 'b0, |w[3:2]'}}}); else t = t + (x[{W - 2}:0] << {{{'|w[5:4], |w[3:2]' if M == 3 else '1' + chr(39) + 'b0, |w[3:2]'}}}); end\n    end\n  end\n  assign s = {{{R}'d0, t}};\n`else\n",
-        f"  wire [{(N + LOADS - 1) // LOADS - 1}:0] gc; fb_fan #(.W({(N + LOADS - 1) // LOADS})) f_g (.a({{{(N + LOADS - 1) // LOADS}{{g}}}}), .x(gc));\n"
-        + "".join(
-            f"  wire [{B - 1}:0] p{i}, n{i}; fb_mul #(.W({W}), .Z({int(M == 3)}), .M({M})) w{i} (.g(gc[{i // LOADS}]), .d(d[{W * i} +: {W}]), .l(l[{2 * M * i} +: {2 * M}]), .p(p{i}), .n(n{i}));\n"
+        "".join(
+            f"  wire [{B - 1}:0] p{i}, n{i}; fb_mul #(.W({W}), .M({M})) w{i} (.d(d[{W * i} +: {W}]), .l(l[{2 * M * i} +: {2 * M}]), .p(p{i}), .n(n{i}));\n"
             for i in range(N)
         ),
     ]
@@ -431,10 +484,22 @@ def engine(d, T, at):
   E_treea u_ta (.g(E_hd), .d(E_ta), .l(E_a), .s(E_sa));
   E_treeb u_tb (.g(E_hb), .d(E_tb), .l(E_b), .s(E_sb));
 """
+    txt += f"""  wire [{H1-1}:0] nz_a;
+  wire [{H-1}:0] nz_b;
+  genvar gate_index;
+  generate
+    for (gate_index=0; gate_index<{H1}; gate_index=gate_index+1) begin : gate_a
+      assign nz_a[gate_index] = |E_ta[5*gate_index +: 4];
+    end
+    for (gate_index=0; gate_index<{H}; gate_index=gate_index+1) begin : gate_b
+      assign nz_b[gate_index] = |E_tb[4*gate_index +: 3];
+    end
+  endgenerate
+"""
     for g in range(GR):  # GR parts, each with its share of the inputs of both trees
         i, j, k, l = g * H1 // GR, (g + 1) * H1 // GR, g * H // GR, (g + 1) * H // GR
         region(f"E_g{g}", [("a", ta[:, i:j].reshape(128 * NL, -1), 6 * GL), ("b", tb[:, k:l].reshape(128 * NL, -1), 4 * GL)], 128)
-        txt += f"  E_g{g} u_g{g} (.ul(E_ul), .uh(E_uh), .l(E_l), .a(E_a[{6 * j - 1}:{6 * i}]), .b(E_b[{4 * l - 1}:{4 * k}]));\n"
+        txt += f"  E_g{g} u_g{g} (.ul(E_ul), .uh(E_uh), .l(E_l), .a_nz(nz_a[{j-1}:{i}]), .b_nz(nz_b[{l-1}:{k}]), .a(E_a[{6 * j - 1}:{6 * i}]), .b(E_b[{4 * l - 1}:{4 * k}]));\n"
     region("E_gk", [("k", R > 0, 64)], 128)
     txt += "  E_gk u_gk (.ul(E_ul), .uh(E_uh), .l(E_l), .k({E_sr, E_sw, E_kb}));\n"
     fa = tree("E_treea", H1, 5, AV), tree("E_treeb", H, 4, AU, 2)
